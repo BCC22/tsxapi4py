@@ -297,9 +297,13 @@ class APIClient:
 
     def _post_request(self, endpoint: str, payload_dict: Dict[str, Any],
                       is_validation_or_reauth_call: bool = False,
-                      per_request_timeout_override: Optional[Tuple[float, float]] = None
+                      per_request_timeout_override: Optional[Tuple[float, float]] = None,
+                      allow_retry: bool = True,
                      ) -> Dict[str, Any]: 
-        """Internal method to make POST requests. Payload is already a dict."""
+        """Internal method to make POST requests. Payload is already a dict.
+
+        allow_retry=False disables 401 token-refresh replay (mutating order paths).
+        """
         if not is_validation_or_reauth_call:
             self._ensure_valid_token()
 
@@ -379,7 +383,12 @@ class APIClient:
                                    action_desc, err_text[:200])
 
             # Handle 401 Unauthorized with re-authentication attempt
-            if e.response is not None and e.response.status_code == 401 and not is_validation_or_reauth_call:
+            if (
+                e.response is not None
+                and e.response.status_code == 401
+                and not is_validation_or_reauth_call
+                and allow_retry
+            ):
                 logger.warning("Received 401 Unauthorized for %s. Attempting re-authentication.", action_desc)
                 try:
                     self._perform_re_authentication_internal()
@@ -387,7 +396,8 @@ class APIClient:
                     # After re-auth, call _post_request again for the original request
                     return self._post_request(endpoint, payload_dict, 
                                               is_validation_or_reauth_call=False, # It's the original request now
-                                              per_request_timeout_override=effective_timeout)
+                                              per_request_timeout_override=effective_timeout,
+                                              allow_retry=False)
                 except AuthenticationError as reauth_err:
                     logger.error("Re-authentication after 401 failed for %s: %s", action_desc, reauth_err)
                     # Raise APIHttpError for the original 401, indicating re-auth also failed
@@ -435,6 +445,214 @@ class APIClient:
         except Exception as e: # Catch-all for other unexpected errors
             logger.error("Unexpected Python error during %s: %s", action_desc, e, exc_info=True)
             raise APIError(f"Unexpected Python error processing API call for {action_desc}: {e}") from e
+
+    def _post_request_for_outcome(
+        self,
+        endpoint: str,
+        payload_dict: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool, bool, Optional[str]]:
+        """Outcome-oriented single-attempt POST. Never retries. Non-2xx is not REJECTED.
+
+        Returns:
+            (response_dict, transport_classification, request_sent, response_received, error_message)
+
+        Only HTTP 2xx with a parsed JSON object yields transport_classification=None so that
+        ACCEPTED/REJECTED application tables may run. Any other status or transport fault
+        yields OUTCOME_UNKNOWN via a non-None transport_classification.
+        """
+        self._ensure_valid_token()
+
+        request_url = f"{self.base_url}{endpoint}"
+        effective_timeout = (self.connect_timeout, self.read_timeout)
+        request_sent = False
+
+        try:
+            # Exactly one outbound attempt — no 401 re-auth replay, no loops.
+            response = self.session.post(
+                request_url, json=payload_dict, timeout=effective_timeout
+            )
+            request_sent = True
+            status = int(response.status_code)
+
+            body = None  # type: Optional[Dict[str, Any]]
+            err_msg = None  # type: Optional[str]
+            try:
+                parsed = response.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+                    err_msg = parsed.get("errorMessage")
+                    if err_msg is not None:
+                        err_msg = str(err_msg)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                body = None
+
+            if status < 200 or status >= 300:
+                # Preserve body for diagnostics but NEVER allow ACCEPTED/REJECTED tables.
+                return (
+                    body,
+                    "http_%s" % status,
+                    True,
+                    True,
+                    err_msg or ("HTTP %s" % status),
+                )
+
+            if body is None:
+                return (
+                    None,
+                    "unparseable",
+                    True,
+                    True,
+                    "response was not a JSON object",
+                )
+            return (body, None, True, True, None)
+        except requests.exceptions.Timeout as exc:
+            return (None, "timeout", True, False, str(exc))
+        except requests.exceptions.ConnectionError as exc:
+            return (None, "connection_error", request_sent, False, str(exc))
+        except requests.exceptions.RequestException as exc:
+            return (None, "connection_error", request_sent, False, str(exc))
+        except Exception as exc:  # pylint: disable=broad-except
+            return (None, "transport_error", request_sent, False, str(exc))
+
+    @staticmethod
+    def _map_place_order_outcome(
+        raw: Optional[Dict[str, Any]],
+        transport_classification: Optional[str],
+        request_sent: bool,
+        response_received: bool,
+        error_message: Optional[str],
+    ) -> schemas.OrderPlacementOutcome:
+        if transport_classification or not response_received:
+            return schemas.OrderPlacementOutcome(
+                state=schemas.OutcomeState.OUTCOME_UNKNOWN,
+                request_sent=request_sent,
+                response_received=response_received,
+                transport_classification=transport_classification,
+                parse_ok=False,
+                error_message=error_message,
+            )
+
+        try:
+            parsed = schemas.PlaceOrderResponse.model_validate(raw)
+        except ValidationError:
+            return schemas.OrderPlacementOutcome(
+                state=schemas.OutcomeState.OUTCOME_UNKNOWN,
+                request_sent=True,
+                response_received=True,
+                parse_ok=False,
+                error_message="failed to parse PlaceOrderResponse",
+            )
+
+        valid_order_id = (
+            parsed.order_id is not None
+            and isinstance(parsed.order_id, int)
+            and parsed.order_id > 0
+        )
+
+        if (
+            parsed.success is True
+            and parsed.error_code == schemas.PlaceOrderErrorCode.Success
+            and valid_order_id
+        ):
+            return schemas.OrderPlacementOutcome(
+                state=schemas.OutcomeState.ACCEPTED,
+                request_sent=True,
+                response_received=True,
+                order_id=parsed.order_id,
+                error_code=int(parsed.error_code),
+                error_message=parsed.error_message,
+                parse_ok=True,
+            )
+
+        if parsed.success is False and parsed.error_code in schemas.PLACE_REJECT_CODES:
+            return schemas.OrderPlacementOutcome(
+                state=schemas.OutcomeState.REJECTED,
+                request_sent=True,
+                response_received=True,
+                error_code=int(parsed.error_code),
+                error_message=parsed.error_message,
+                parse_ok=True,
+            )
+
+        return schemas.OrderPlacementOutcome(
+            state=schemas.OutcomeState.OUTCOME_UNKNOWN,
+            request_sent=True,
+            response_received=True,
+            order_id=parsed.order_id if valid_order_id else None,
+            error_code=int(parsed.error_code),
+            error_message=parsed.error_message,
+            parse_ok=True,
+        )
+
+    @staticmethod
+    def _map_modify_order_outcome(
+        raw: Optional[Dict[str, Any]],
+        transport_classification: Optional[str],
+        request_sent: bool,
+        response_received: bool,
+        error_message: Optional[str],
+        account_id: int,
+        order_id: int,
+    ) -> schemas.OrderModifyOutcome:
+        if transport_classification or not response_received:
+            return schemas.OrderModifyOutcome(
+                state=schemas.OutcomeState.OUTCOME_UNKNOWN,
+                request_sent=request_sent,
+                response_received=response_received,
+                account_id=account_id,
+                order_id=order_id,
+                transport_classification=transport_classification,
+                parse_ok=False,
+                error_message=error_message,
+            )
+
+        try:
+            parsed = schemas.ModifyOrderResponseTyped.model_validate(raw)
+        except ValidationError:
+            return schemas.OrderModifyOutcome(
+                state=schemas.OutcomeState.OUTCOME_UNKNOWN,
+                request_sent=True,
+                response_received=True,
+                account_id=account_id,
+                order_id=order_id,
+                parse_ok=False,
+                error_message="failed to parse ModifyOrderResponse",
+            )
+
+        if parsed.success is True and parsed.error_code == schemas.ModifyOrderErrorCode.Success:
+            return schemas.OrderModifyOutcome(
+                state=schemas.OutcomeState.ACCEPTED,
+                request_sent=True,
+                response_received=True,
+                account_id=account_id,
+                order_id=order_id,
+                error_code=int(parsed.error_code),
+                error_message=parsed.error_message,
+                parse_ok=True,
+            )
+
+        if parsed.success is False and parsed.error_code in schemas.MODIFY_REJECT_CODES:
+            return schemas.OrderModifyOutcome(
+                state=schemas.OutcomeState.REJECTED,
+                request_sent=True,
+                response_received=True,
+                account_id=account_id,
+                order_id=order_id,
+                error_code=int(parsed.error_code),
+                error_message=parsed.error_message,
+                parse_ok=True,
+            )
+
+        return schemas.OrderModifyOutcome(
+            state=schemas.OutcomeState.OUTCOME_UNKNOWN,
+            request_sent=True,
+            response_received=True,
+            account_id=account_id,
+            order_id=order_id,
+            error_code=int(parsed.error_code),
+            error_message=parsed.error_message,
+            parse_ok=True,
+        )
 
     # --- Public API Methods (Example: get_historical_bars with corrected timeout usage) ---
 
@@ -550,10 +768,44 @@ class APIClient:
         except APIError: raise
         except Exception as e_generic: logger.error(f"Err search_contract_by_id: {e_generic}"); raise APIError(f"Err: {e_generic}")
     
-    def place_order(self, order_payload_model: schemas.OrderBase) -> schemas.OrderPlacementResponse:
+    def place_order(
+        self,
+        order_payload_model: Union[
+            schemas.OrderBase,
+            schemas.PlaceOrderRequest,
+            schemas.NativeBracketMarketRequest,
+            schemas.NativeBracketLimitRequest,
+        ],
+    ) -> Union[schemas.OrderPlacementResponse, schemas.PlaceOrderResponse]:
+        if isinstance(
+            order_payload_model,
+            (
+                schemas.PlaceOrderRequest,
+                schemas.NativeBracketMarketRequest,
+                schemas.NativeBracketLimitRequest,
+            ),
+        ):
+            response_dict: Optional[Dict[str, Any]] = None
+            try:
+                payload_dict = order_payload_model.model_dump(by_alias=True, exclude_none=True)
+                response_dict = self._post_request(
+                    "/api/Order/place", payload_dict, allow_retry=False
+                )
+                return schemas.PlaceOrderResponse.model_validate(response_dict)
+            except ValidationError as e_val:
+                raise APIResponseParsingError(
+                    "Failed to parse PlaceOrderResponse: %s" % e_val,
+                    raw_response_text=str(response_dict),
+                ) from e_val
+            except APIError:
+                raise
+            except Exception as e_generic:
+                logger.error("Err place_order (typed): %s", e_generic)
+                raise APIError("Err: %s" % e_generic) from e_generic
+
         if not isinstance(order_payload_model, schemas.OrderBase):
             raise TypeError("place_order expects a Pydantic OrderBase derived model instance.")
-        response_dict: Optional[Dict[str, Any]] = None
+        response_dict = None  # type: Optional[Dict[str, Any]]
         try:
             payload_dict = order_payload_model.model_dump(by_alias=True, exclude_none=True)
             # ProjectX Order/place expects "type"; never substitute a safer-looking default.
@@ -564,16 +816,180 @@ class APIClient:
                 raise InvalidParameterError("Order payload requires integer field 'type'.")
             if order_type_code not in {1, 2, 4, 5, 6, 7}:
                 raise InvalidParameterError(
-                    f"Unsupported ProjectX Order/place type: {order_type_code}."
+                    "Unsupported ProjectX Order/place type: %s." % order_type_code
                 )
             payload_dict["type"] = order_type_code
             payload_dict.pop("orderType", None)
-            response_dict = self._post_request("/api/Order/place", payload_dict)
+            response_dict = self._post_request(
+                "/api/Order/place", payload_dict, allow_retry=False
+            )
             return schemas.OrderPlacementResponse.model_validate(response_dict)
         except ValidationError as e_val:
             raise APIResponseParsingError(f"Failed to parse OrderPlacementResponse: {e_val}", raw_response_text=str(response_dict)) from e_val
         except APIError: raise
         except Exception as e_generic: logger.error(f"Err place_order: {e_generic}"); raise APIError(f"Err: {e_generic}")
+
+    def place_order_with_outcome(
+        self,
+        request: Union[
+            schemas.PlaceOrderRequest,
+            schemas.NativeBracketMarketRequest,
+            schemas.NativeBracketLimitRequest,
+        ],
+    ) -> schemas.OrderPlacementOutcome:
+        allowed = (
+            schemas.PlaceOrderRequest,
+            schemas.NativeBracketMarketRequest,
+            schemas.NativeBracketLimitRequest,
+        )
+        if not isinstance(request, allowed):
+            raise TypeError(
+                "place_order_with_outcome expects PlaceOrderRequest or NativeBracket request models."
+            )
+        payload_dict = request.model_dump(by_alias=True, exclude_none=True)
+        raw, transport, sent, received, err = self._post_request_for_outcome(
+            "/api/Order/place", payload_dict
+        )
+        return self._map_place_order_outcome(raw, transport, sent, received, err)
+
+    def query_orders_v2(
+        self, request: schemas.SearchOrdersQueryRequest
+    ) -> schemas.SearchOrdersQueryResponse:
+        response_dict: Optional[Dict[str, Any]] = None
+        try:
+            payload_dict = request.model_dump(
+                mode="json", by_alias=True, exclude_none=True
+            )
+            response_dict = self._post_request("/api/Order/v2/query", payload_dict)
+            return schemas.SearchOrdersQueryResponse.model_validate(response_dict)
+        except ValidationError as e_val:
+            raise APIResponseParsingError(
+                "Failed to parse SearchOrdersQueryResponse: %s" % e_val,
+                raw_response_text=str(response_dict),
+            ) from e_val
+        except APIError:
+            raise
+        except Exception as e_generic:
+            logger.error("Err query_orders_v2: %s", e_generic)
+            raise APIError("Err: %s" % e_generic) from e_generic
+
+    def query_orders_v2_paginated(
+        self,
+        account_id: int,
+        statuses: List[schemas.OrderStatus],
+        page_size: int,
+        max_pages: int,
+    ) -> schemas.PaginationTraversalResult:
+        if page_size <= 0:
+            raise InvalidParameterError("page_size must be > 0")
+        if max_pages <= 0:
+            raise InvalidParameterError("max_pages must be > 0")
+        if not statuses:
+            raise InvalidParameterError("statuses must be non-empty")
+
+        accumulated = []  # type: List[schemas.OrderModel]
+        seen_ids = set()  # type: set
+        total_count = None  # type: Optional[int]
+        page_offset = 0
+        page_index = 0
+
+        def _unknown(reason: str) -> schemas.PaginationTraversalResult:
+            return schemas.PaginationTraversalResult(
+                state=schemas.PaginationResultState.UNKNOWN,
+                orders=tuple(accumulated),
+                total_count=total_count,
+                pages_consumed=page_index,
+                reason=reason,
+            )
+
+        while True:
+            if page_index >= max_pages:
+                return _unknown("max_pages reached before completeness")
+
+            request = schemas.SearchOrdersQueryRequest(
+                filter=schemas.GatewayOrderFilter(
+                    accountId=account_id,
+                    statuses=statuses,
+                ),
+                pageSize=page_size,
+                pageOffset=page_offset,
+                sortBy=schemas.OrderSortField.Id,
+                sortDirection=schemas.SortDirection.Asc,
+                includeTotalCount=True,
+            )
+            try:
+                response = self.query_orders_v2(request)
+            except (APIError, ValidationError) as exc:
+                return _unknown("query failure: %s" % exc)
+
+            if response.success is not True:
+                return _unknown("success is not True")
+            if response.error_code != schemas.SearchOrderErrorCode.Success:
+                return _unknown("errorCode is not Success")
+            if response.total_count is None:
+                return _unknown("totalCount absent")
+            if response.total_count < 0:
+                return _unknown("totalCount < 0")
+            if total_count is None:
+                total_count = response.total_count
+            elif response.total_count != total_count:
+                return _unknown("totalCount changed across pages")
+
+            if response.orders is None:
+                return _unknown("orders is None")
+
+            orders_page = response.orders
+            if len(orders_page) > page_size:
+                return _unknown("returned len(orders) > page_size")
+
+            for order in orders_page:
+                if not isinstance(order.id, int) or order.id <= 0:
+                    return _unknown("order id absent, non-integer, or <= 0")
+                if order.id in seen_ids:
+                    return _unknown("duplicate order ID observed")
+                seen_ids.add(order.id)
+                accumulated.append(order)
+
+            if total_count < len(seen_ids):
+                return _unknown("totalCount < accumulated unique count")
+
+            page_index += 1
+
+            if len(orders_page) == 0 and len(seen_ids) < total_count:
+                return _unknown("zero-length page before unique_count == totalCount")
+
+            if len(seen_ids) == total_count:
+                return schemas.PaginationTraversalResult(
+                    state=schemas.PaginationResultState.COMPLETE,
+                    orders=tuple(accumulated),
+                    total_count=total_count,
+                    pages_consumed=page_index,
+                )
+
+            if len(orders_page) == 0:
+                return _unknown("zero-length page with incomplete accumulation")
+
+            next_offset = page_offset + len(orders_page)
+            if next_offset == page_offset and len(orders_page) > 0:
+                return _unknown("offset failed to advance")
+            page_offset = next_offset
+
+    def modify_bracket_stop(
+        self, request: schemas.ModifyBracketStopRequest
+    ) -> schemas.OrderModifyOutcome:
+        payload_dict = request.model_dump(by_alias=True, exclude_none=True)
+        raw, transport, sent, received, err = self._post_request_for_outcome(
+            "/api/Order/modify", payload_dict
+        )
+        return self._map_modify_order_outcome(
+            raw,
+            transport,
+            sent,
+            received,
+            err,
+            request.account_id,
+            request.order_id,
+        )
 
     def cancel_order(self, account_id: int, order_id: int) -> schemas.CancelOrderResponse:
         """Returns endpoint acknowledgement, NOT broker-state confirmation.

@@ -3,7 +3,7 @@
 Pydantic models for API request payloads and response structures.
 """
 from datetime import datetime
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import List, Optional, Any, Dict, Union, Literal # Literal is already imported
 from pydantic import BaseModel, Field, validator, model_validator # validator is V1, field_validator for V2 field specific
 
@@ -289,3 +289,397 @@ class TradeSearchResponse(BaseResponseModel):
 # --- Generic Success/Failure Response (if needed for simple endpoints) ---
 class GenericSuccessResponse(BaseResponseModel):
     message: Optional[str] = None
+
+# =============================================================================
+# M1.2d ratified amendment models (PREBUILD LF 926e2ee7…)
+# requires-python >=3.8; typing.Union/FrozenSet/Tuple; ConfigDict; extra=forbid.
+# =============================================================================
+
+from typing import FrozenSet, Mapping, Sequence, Tuple  # noqa: E402
+from datetime import timezone  # noqa: E402
+
+from pydantic import ConfigDict, field_validator  # noqa: E402
+
+
+class OrderSide(IntEnum):
+    Bid = 0
+    Ask = 1
+
+
+class OrderType(IntEnum):
+    Unknown = 0
+    Limit = 1
+    Market = 2
+    StopLimit = 3
+    Stop = 4
+    TrailingStop = 5
+    JoinBid = 6
+    JoinAsk = 7
+
+
+class OrderStatus(IntEnum):
+    None_ = 0
+    Open = 1
+    Filled = 2
+    Cancelled = 3
+    Expired = 4
+    Rejected = 5
+    Pending = 6
+    PendingCancellation = 7
+    Suspended = 8
+
+
+class PlaceOrderErrorCode(IntEnum):
+    Success = 0
+    AccountNotFound = 1
+    OrderRejected = 2
+    InsufficientFunds = 3
+    AccountViolation = 4
+    OutsideTradingHours = 5
+    OrderPending = 6
+    UnknownError = 7
+    ContractNotFound = 8
+    ContractNotActive = 9
+    AccountRejected = 10
+
+
+class ModifyOrderErrorCode(IntEnum):
+    Success = 0
+    AccountNotFound = 1
+    OrderNotFound = 2
+    Rejected = 3
+    Pending = 4
+    UnknownError = 5
+    AccountRejected = 6
+    ContractNotFound = 7
+
+
+class SearchOrderErrorCode(IntEnum):
+    Success = 0
+    AccountNotFound = 1
+
+
+class OrderSortField(IntEnum):
+    CreatedAt = 0
+    Id = 1
+
+
+class SortDirection(IntEnum):
+    Asc = 0
+    Desc = 1
+
+
+class PlaceOrderBracket(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    ticks: int = Field(..., alias="ticks")
+    type: OrderType = Field(..., alias="type")
+
+
+class PlaceOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    account_id: int = Field(..., alias="accountId")
+    contract_id: str = Field(..., alias="contractId")
+    type: OrderType = Field(..., alias="type")
+    side: OrderSide = Field(..., alias="side")
+    size: int = Field(..., alias="size")
+    limit_price: Optional[float] = Field(None, alias="limitPrice")
+    stop_price: Optional[float] = Field(None, alias="stopPrice")
+    trail_price: Optional[float] = Field(None, alias="trailPrice")
+    custom_tag: Optional[str] = Field(None, alias="customTag")
+    stop_loss_bracket: Optional[PlaceOrderBracket] = Field(None, alias="stopLossBracket")
+    take_profit_bracket: Optional[PlaceOrderBracket] = Field(None, alias="takeProfitBracket")
+
+
+class NativeBracketMarketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    account_id: int = Field(..., alias="accountId")
+    contract_id: str = Field(..., alias="contractId")
+    side: OrderSide = Field(..., alias="side")
+    size: int = Field(..., alias="size", gt=0)
+    custom_tag: str = Field(..., alias="customTag", min_length=1)
+    stop_loss_bracket: PlaceOrderBracket = Field(..., alias="stopLossBracket")
+    take_profit_bracket: PlaceOrderBracket = Field(..., alias="takeProfitBracket")
+    type: Literal[OrderType.Market] = Field(OrderType.Market, alias="type")
+
+
+class NativeBracketLimitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    account_id: int = Field(..., alias="accountId")
+    contract_id: str = Field(..., alias="contractId")
+    side: OrderSide = Field(..., alias="side")
+    size: int = Field(..., alias="size", gt=0)
+    limit_price: float = Field(..., alias="limitPrice")
+    custom_tag: str = Field(..., alias="customTag", min_length=1)
+    stop_loss_bracket: PlaceOrderBracket = Field(..., alias="stopLossBracket")
+    take_profit_bracket: PlaceOrderBracket = Field(..., alias="takeProfitBracket")
+    type: Literal[OrderType.Limit] = Field(OrderType.Limit, alias="type")
+
+
+NativeBracketRequest = Union[NativeBracketMarketRequest, NativeBracketLimitRequest]
+
+
+class PlaceOrderResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    success: bool = Field(..., alias="success")
+    error_code: PlaceOrderErrorCode = Field(..., alias="errorCode")
+    error_message: Optional[str] = Field(None, alias="errorMessage")
+    order_id: Optional[int] = Field(None, alias="orderId")
+
+
+class ModifyOrderResponseTyped(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    success: bool = Field(..., alias="success")
+    error_code: ModifyOrderErrorCode = Field(..., alias="errorCode")
+    error_message: Optional[str] = Field(None, alias="errorMessage")
+
+
+class OutcomeState(str, Enum):
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+
+
+class OrderPlacementOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    state: OutcomeState
+    request_sent: bool
+    response_received: bool
+    order_id: Optional[int] = None
+    error_code: Optional[int] = None
+    error_message: Optional[str] = None
+    transport_classification: Optional[str] = None
+    parse_ok: bool
+
+
+class OrderModifyOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    state: OutcomeState
+    request_sent: bool
+    response_received: bool
+    account_id: int
+    order_id: int
+    error_code: Optional[int] = None
+    error_message: Optional[str] = None
+    transport_classification: Optional[str] = None
+    parse_ok: bool
+
+
+class GatewayOrderFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    account_id: int = Field(..., alias="accountId")
+    statuses: Optional[List[OrderStatus]] = Field(None, alias="statuses")
+    contract_id: Optional[str] = Field(None, alias="contractId")
+    created_after: Optional[datetime] = Field(None, alias="createdAfter")
+    created_before: Optional[datetime] = Field(None, alias="createdBefore")
+
+    @field_validator("created_after", "created_before")
+    @classmethod
+    def _require_timezone_aware_utc(cls, value: Optional[datetime]) -> Optional[datetime]:
+        """V2 datetime filters must be timezone-aware; normalize to UTC."""
+        if value is None:
+            return None
+        if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+            raise ValueError(
+                "createdAfter/createdBefore must be timezone-aware (UTC required)"
+            )
+        return value.astimezone(timezone.utc)
+
+
+class SearchOrdersQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    filter: GatewayOrderFilter = Field(..., alias="filter")
+    page_size: Optional[int] = Field(None, alias="pageSize")
+    page_offset: Optional[int] = Field(None, alias="pageOffset")
+    sort_by: Optional[OrderSortField] = Field(None, alias="sortBy")
+    sort_direction: Optional[SortDirection] = Field(None, alias="sortDirection")
+    include_total_count: Optional[bool] = Field(None, alias="includeTotalCount")
+
+
+class OrderModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    id: int = Field(..., alias="id")
+    account_id: int = Field(..., alias="accountId")
+    contract_id: str = Field(..., alias="contractId")
+    symbol_id: str = Field(..., alias="symbolId")
+    creation_timestamp: datetime = Field(..., alias="creationTimestamp")
+    update_timestamp: datetime = Field(..., alias="updateTimestamp")
+    status: OrderStatus = Field(..., alias="status")
+    type: OrderType = Field(..., alias="type")
+    side: OrderSide = Field(..., alias="side")
+    size: int = Field(..., alias="size")
+    fill_volume: int = Field(..., alias="fillVolume")
+    limit_price: Optional[float] = Field(None, alias="limitPrice")
+    stop_price: Optional[float] = Field(None, alias="stopPrice")
+    filled_price: Optional[float] = Field(None, alias="filledPrice")
+    custom_tag: Optional[str] = Field(None, alias="customTag")
+    trail_distance: Optional[int] = Field(None, alias="trailDistance")
+    trail_price: Optional[float] = Field(None, alias="trailPrice")
+    parent_order_id: Optional[int] = Field(None, alias="parentOrderId")
+    linked_order_id: Optional[int] = Field(None, alias="linkedOrderId")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _dual_read_linked_order_id(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        canonical = data.get("linkedOrderId", data.get("linked_order_id"))
+        legacy = data.get("linkedOrderld")
+        if canonical is not None and legacy is not None and canonical != legacy:
+            raise ValueError("conflicting linkedOrderId and linkedOrderld values")
+        out = dict(data)
+        if canonical is None and legacy is not None:
+            out["linkedOrderId"] = legacy
+        out.pop("linkedOrderld", None)
+        return out
+
+
+class SearchOrdersQueryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    success: bool = Field(..., alias="success")
+    error_code: SearchOrderErrorCode = Field(..., alias="errorCode")
+    error_message: Optional[str] = Field(None, alias="errorMessage")
+    orders: Optional[List[OrderModel]] = Field(None, alias="orders")
+    total_count: Optional[int] = Field(None, alias="totalCount")
+
+
+class CompletenessAssessment(str, Enum):
+    UNKNOWN = "UNKNOWN"
+    STATIC_COMPLETE_EMPTY = "STATIC_COMPLETE_EMPTY"
+    # Nonempty completeness is never certified by this single-response helper.
+    # Only query_orders_v2_paginated may certify a nonempty COMPLETE collection.
+
+
+def assess_search_orders_completeness(response: SearchOrdersQueryResponse) -> CompletenessAssessment:
+    """Fail-closed single-response completeness.
+
+    Only STATIC_COMPLETE_EMPTY is certifiable here (explicit [] and totalCount==0).
+    Any nonempty orders list — even when totalCount matches page length — is UNKNOWN.
+    """
+    if response.orders is None:
+        return CompletenessAssessment.UNKNOWN
+    if response.total_count is None:
+        return CompletenessAssessment.UNKNOWN
+    if response.success is not True:
+        return CompletenessAssessment.UNKNOWN
+    if response.error_code != SearchOrderErrorCode.Success:
+        return CompletenessAssessment.UNKNOWN
+    if response.total_count < 0:
+        return CompletenessAssessment.UNKNOWN
+    if response.orders == [] and response.total_count == 0:
+        return CompletenessAssessment.STATIC_COMPLETE_EMPTY
+    return CompletenessAssessment.UNKNOWN
+
+
+class ModifyBracketStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    account_id: int = Field(..., alias="accountId")
+    order_id: int = Field(..., alias="orderId")
+    stop_price: float = Field(..., alias="stopPrice")
+
+
+class StatusNamespaceId(str, Enum):
+    PROJECTX_API_STATUS = "PROJECTX_API_STATUS"
+    ORDER_HANDLER_STATUS = "ORDER_HANDLER_STATUS"
+    USERHUB_ORDER_STATUS = "USERHUB_ORDER_STATUS"
+    V2_QUERY_CONTRACT_STATUS = "V2_QUERY_CONTRACT_STATUS"
+
+
+class OrderStatusObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    parsed_order: Optional[OrderModel]
+    status_raw: Union[int, str]
+    status_namespace_id: StatusNamespaceId
+    observed_at_utc: datetime
+    source_endpoint: str
+
+
+def observe_v2_order(order: OrderModel, observed_at_utc: datetime) -> OrderStatusObservation:
+    return OrderStatusObservation(
+        parsed_order=order,
+        status_raw=int(order.status),
+        status_namespace_id=StatusNamespaceId.V2_QUERY_CONTRACT_STATUS,
+        observed_at_utc=observed_at_utc,
+        source_endpoint="/api/Order/v2/query",
+    )
+
+
+def observe_legacy_search_order(order: OrderModel, observed_at_utc: datetime) -> OrderStatusObservation:
+    return OrderStatusObservation(
+        parsed_order=order,
+        status_raw=int(order.status),
+        status_namespace_id=StatusNamespaceId.PROJECTX_API_STATUS,
+        observed_at_utc=observed_at_utc,
+        source_endpoint="/api/Order/search",
+    )
+
+
+def observe_userhub_order(
+    payload: Mapping[str, Any],
+    status_raw: Union[int, str],
+    observed_at_utc: datetime,
+) -> OrderStatusObservation:
+    _ = payload
+    return OrderStatusObservation(
+        parsed_order=None,
+        status_raw=status_raw,
+        status_namespace_id=StatusNamespaceId.USERHUB_ORDER_STATUS,
+        observed_at_utc=observed_at_utc,
+        source_endpoint="UserHub.GatewayUserOrder",
+    )
+
+
+class SubscriptionState(str, Enum):
+    NOT_REQUESTED = "NOT_REQUESTED"
+    PENDING = "PENDING"
+    SENT_UNVERIFIED = "SENT_UNVERIFIED"
+    ACTIVE_ACKNOWLEDGED = "ACTIVE_ACKNOWLEDGED"
+    GAP = "GAP"
+    ABANDONED = "ABANDONED"
+
+
+class UserHubLivenessSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    connection_state: Any
+    subscription_state: SubscriptionState
+    observed_at_utc: datetime
+    state_change_monotonic_ns: int
+    keepalive_interval_s: Optional[float] = None
+    reconnect_generation: int
+
+
+class PaginationResultState(str, Enum):
+    COMPLETE = "COMPLETE"
+    UNKNOWN = "UNKNOWN"
+
+
+class PaginationTraversalResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    state: PaginationResultState
+    orders: Tuple[OrderModel, ...]
+    total_count: Optional[int] = None
+    pages_consumed: int
+    reason: Optional[str] = None
+
+
+PLACE_REJECT_CODES = frozenset(
+    [
+        PlaceOrderErrorCode.AccountNotFound,
+        PlaceOrderErrorCode.OrderRejected,
+        PlaceOrderErrorCode.InsufficientFunds,
+        PlaceOrderErrorCode.AccountViolation,
+        PlaceOrderErrorCode.OutsideTradingHours,
+        PlaceOrderErrorCode.ContractNotFound,
+        PlaceOrderErrorCode.ContractNotActive,
+        PlaceOrderErrorCode.AccountRejected,
+    ]
+)
+
+MODIFY_REJECT_CODES = frozenset(
+    [
+        ModifyOrderErrorCode.AccountNotFound,
+        ModifyOrderErrorCode.OrderNotFound,
+        ModifyOrderErrorCode.Rejected,
+        ModifyOrderErrorCode.AccountRejected,
+        ModifyOrderErrorCode.ContractNotFound,
+    ]
+)

@@ -8,6 +8,11 @@ from .client import (
     MAX_BARS_PER_REQUEST
 )
 from .contract_utils import get_futures_contract_details
+from .bracket_discovery import (
+    BracketRolePolicy,
+    hypothesize_bracket_children,
+)
+from . import schemas
 
 from .exceptions import (
     APIError,
@@ -33,6 +38,13 @@ __all__ = [
 
     # From contract_utils.py
     "get_futures_contract_details",
+
+    # Bracket discovery
+    "BracketRolePolicy",
+    "hypothesize_bracket_children",
+
+    # Schemas module
+    "schemas",
 
     # Exceptions
     "APIError",

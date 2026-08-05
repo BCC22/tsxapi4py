@@ -8,13 +8,13 @@ of market data from the TopStep API.
 """
 
 # Version information
-__version__ = '0.1.0'
+__version__ = '0.4.0'
 
 # Import key components for easier access
 from .auth import authenticate
 from .api.client import APIClient, MAX_BARS_PER_REQUEST
 from .api.contract_utils import get_futures_contract_details
-from .real_time import DataStream, UserHubStream, StreamConnectionState
+from .real_time import DataStream, UserHubStream, StreamConnectionState, SubscriptionState, UserHubLivenessSnapshot
 from .pipeline import LiveCandleAggregator, DataManager
 from .trading import ( # <--- IMPORT FROM .trading
     OrderPlacer,
@@ -56,6 +56,8 @@ __all__ = [
     'DataStream',
     'UserHubStream',
     'StreamConnectionState',
+    'SubscriptionState',
+    'UserHubLivenessSnapshot',
     'LiveCandleAggregator',
     'DataManager',
     'OrderPlacer', 

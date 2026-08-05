@@ -1,12 +1,15 @@
 # tsxapipy/real_time/user_hub_stream.py
 import logging
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Callable, Optional, Any, List, Dict
 
 from signalrcore.hub_connection_builder import HubConnectionBuilder # Make sure this is imported
 
 from tsxapipy.config import USER_HUB_URL 
-from tsxapipy.api import APIClient 
+from tsxapipy.api import APIClient
+from tsxapipy.api.schemas import SubscriptionState, UserHubLivenessSnapshot
 from .stream_state import StreamConnectionState
 # BaseStream import was missing in the provided snippet, but it inherits from it.
 # Assuming BaseStream is defined correctly and handles common SignalR logic.
@@ -25,6 +28,9 @@ PositionUpdateCallback = Callable[[Dict[str, Any]], None]
 UserTradeCallback = Callable[[Dict[str, Any]], None] # Added based on typical usage
 StreamErrorCallback = Callable[[Any], None]
 StreamStateChangeCallback = Callable[[str], None] # Argument is state name (str)
+SubscriptionStateChangeCallback = Callable[
+    [SubscriptionState, SubscriptionState, datetime, int], None
+]
 
 # This UserHubStream is simplified and doesn't inherit from a detailed BaseStream
 # from your prompt. I'll reconstruct a more functional version based on common patterns
@@ -45,7 +51,8 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
         on_user_trade_update: Optional[UserTradeCallback] = None, # ADDED
         subscribe_to_accounts_globally: bool = True, # ADDED
         on_error_callback: Optional[StreamErrorCallback] = None, # RENAMED from on_error
-        on_state_change_callback: Optional[StreamStateChangeCallback] = None # RENAMED from on_state_change
+        on_state_change_callback: Optional[StreamStateChangeCallback] = None, # RENAMED from on_state_change
+        on_subscription_state_change_callback: Optional[SubscriptionStateChangeCallback] = None,
     ):
         """
         Initialize the UserHubStream.
@@ -63,9 +70,16 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
         self.subscribe_to_accounts_globally = subscribe_to_accounts_globally
         self.on_error_callback = on_error_callback
         self.on_state_change_callback = on_state_change_callback
+        self.on_subscription_state_change_callback = on_subscription_state_change_callback
 
         self.connection: Optional[HubConnectionBuilder] = None # Correct type hint
         self.connection_status = StreamConnectionState.NOT_INITIALIZED # Internal state tracking
+        self.subscription_state = SubscriptionState.NOT_REQUESTED
+        self._state_change_monotonic_ns = time.monotonic_ns()
+        self.reconnect_generation = 0
+        self._subscription_invalid_transitions = []  # type: List[Dict[str, Any]]
+        self._keepalive_interval_s = 10.0
+        self._liveness_lock = threading.RLock()
         
         self._current_token_for_url: Optional[str] = None
         self._wss_hub_url_no_token: str = "" # Base WSS URL without token
@@ -155,17 +169,108 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
 
     def _set_connection_state(self, new_state: StreamConnectionState, reason: Optional[str] = None):
         """Safely updates and logs connection state, invoking callback if changed."""
-        if self.connection_status != new_state:
+        callback = None
+        new_name = None
+        with self._liveness_lock:
+            if self.connection_status == new_state:
+                return
             old_state_name = self.connection_status.name
             self.connection_status = new_state
             log_msg = f"UserHubStream (Acct: {self.account_id}): State changed from {old_state_name} to {new_state.name}."
-            if reason: log_msg += f" Reason: {reason}"
+            if reason:
+                log_msg += f" Reason: {reason}"
             self.logger.info(log_msg)
-            if self.on_state_change_callback:
-                try:
-                    self.on_state_change_callback(new_state.name) # Pass string name
-                except Exception as e_cb:
-                    self.logger.error(f"UserHubStream (Acct: {self.account_id}): Error in on_state_change_callback: {e_cb}", exc_info=True)
+            callback = self.on_state_change_callback
+            new_name = new_state.name
+        if callback is not None:
+            try:
+                callback(new_name)
+            except Exception as e_cb:
+                self.logger.error(f"UserHubStream (Acct: {self.account_id}): Error in on_state_change_callback: {e_cb}", exc_info=True)
+
+    _SUBSCRIPTION_TRANSITIONS = {
+        ("subscribe_requested", SubscriptionState.NOT_REQUESTED): SubscriptionState.PENDING,
+        ("subscribe_requested", SubscriptionState.GAP): SubscriptionState.PENDING,
+        ("subscription_send_succeeded", SubscriptionState.PENDING): SubscriptionState.SENT_UNVERIFIED,
+        ("subscription_send_failed", SubscriptionState.PENDING): SubscriptionState.GAP,
+        ("transport_close_or_error", SubscriptionState.NOT_REQUESTED): SubscriptionState.NOT_REQUESTED,
+        ("transport_close_or_error", SubscriptionState.PENDING): SubscriptionState.GAP,
+        ("transport_close_or_error", SubscriptionState.SENT_UNVERIFIED): SubscriptionState.GAP,
+        ("transport_close_or_error", SubscriptionState.ACTIVE_ACKNOWLEDGED): SubscriptionState.GAP,
+        ("transport_close_or_error", SubscriptionState.GAP): SubscriptionState.GAP,
+        ("transport_close_or_error", SubscriptionState.ABANDONED): SubscriptionState.ABANDONED,
+        ("resubscription_begins", SubscriptionState.GAP): SubscriptionState.PENDING,
+        ("explicit_stop", SubscriptionState.NOT_REQUESTED): SubscriptionState.ABANDONED,
+        ("explicit_stop", SubscriptionState.PENDING): SubscriptionState.ABANDONED,
+        ("explicit_stop", SubscriptionState.SENT_UNVERIFIED): SubscriptionState.ABANDONED,
+        ("explicit_stop", SubscriptionState.ACTIVE_ACKNOWLEDGED): SubscriptionState.ABANDONED,
+        ("explicit_stop", SubscriptionState.GAP): SubscriptionState.ABANDONED,
+        ("explicit_stop", SubscriptionState.ABANDONED): SubscriptionState.ABANDONED,
+        # Authoritative acknowledgment only — never invoked from ordinary event handlers.
+        ("server_acknowledgement", SubscriptionState.SENT_UNVERIFIED): SubscriptionState.ACTIVE_ACKNOWLEDGED,
+    }
+
+    def apply_subscription_event(self, event: str) -> bool:
+        """Apply a subscription lifecycle event per governed transition table."""
+        callback = None
+        previous = None
+        next_state = None
+        mono_ns = None
+        observed_at = None
+
+        with self._liveness_lock:
+            key = (event, self.subscription_state)
+            mapped = self._SUBSCRIPTION_TRANSITIONS.get(key)
+
+            if event == "reconnect_established":
+                return False
+
+            if mapped is None:
+                self._subscription_invalid_transitions.append(
+                    {
+                        "from_state": self.subscription_state.value,
+                        "event": event,
+                        "to_state_attempted": None,
+                    }
+                )
+                return False
+
+            if mapped == self.subscription_state:
+                return False
+
+            previous = self.subscription_state
+            next_state = mapped
+            self.subscription_state = next_state
+            self._state_change_monotonic_ns = time.monotonic_ns()
+            mono_ns = self._state_change_monotonic_ns
+            if event == "transport_close_or_error":
+                self.reconnect_generation += 1
+            callback = self.on_subscription_state_change_callback
+            observed_at = datetime.now(timezone.utc)
+
+        if callback is not None:
+            try:
+                callback(previous, next_state, observed_at, mono_ns)
+            except Exception as e_cb:
+                self.logger.error(
+                    "UserHubStream (Acct: %s): Error in on_subscription_state_change_callback: %s",
+                    self.account_id,
+                    e_cb,
+                    exc_info=True,
+                )
+        return True
+
+    def get_liveness_snapshot(self) -> UserHubLivenessSnapshot:
+        """Return current connection + subscription liveness evidence (atomic copy)."""
+        with self._liveness_lock:
+            return UserHubLivenessSnapshot(
+                connection_state=self.connection_status,
+                subscription_state=self.subscription_state,
+                observed_at_utc=datetime.now(timezone.utc),
+                state_change_monotonic_ns=self._state_change_monotonic_ns,
+                keepalive_interval_s=self._keepalive_interval_s,
+                reconnect_generation=self.reconnect_generation,
+            )
     
     def _on_open(self):
         """Callback for when the SignalR connection successfully opens."""
@@ -174,6 +279,7 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
 
     def _on_close(self):
         """Callback for when the SignalR connection closes."""
+        self.apply_subscription_event("transport_close_or_error")
         # If stop was intentionally called, state would be STOPPING then DISCONNECTED by stop()
         if self.connection_status not in [StreamConnectionState.STOPPING, StreamConnectionState.DISCONNECTED, StreamConnectionState.ERROR]:
             self._set_connection_state(StreamConnectionState.DISCONNECTED, "SignalR connection closed unexpectedly")
@@ -183,6 +289,7 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
 
     def _on_error_signalr(self, error_payload: Any):
         """Callback for fundamental SignalR connection errors (not hub invocation errors)."""
+        self.apply_subscription_event("transport_close_or_error")
         error_message = str(error_payload) if error_payload else "Unknown SignalR transport error"
         self.logger.error(f"UserHubStream (Acct: {self.account_id}): Underlying SignalR connection error: {error_message}", exc_info=isinstance(error_payload, Exception))
         self._set_connection_state(StreamConnectionState.ERROR, f"SignalR transport error: {error_message[:100]}")
@@ -239,6 +346,7 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
             return
         try:
             self.logger.info(f"UserHubStream (Acct: {self.account_id}): Sending subscriptions. Global: {self.subscribe_to_accounts_globally}")
+            self.apply_subscription_event("subscribe_requested")
             
             if self._callbacks["account"]:
                 if self.subscribe_to_accounts_globally:
@@ -268,8 +376,10 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
                 self.logger.warning(f"UserHubStream (Acct: {self.account_id}): Callbacks for Orders/Positions/UserTrades exist, but account_id is invalid. Not subscribing.")
             
             self.logger.info(f"UserHubStream (Acct: {self.account_id}): Subscription messages sent.")
+            self.apply_subscription_event("subscription_send_succeeded")
         except Exception as e: 
             self.logger.error(f"UserHubStream (Acct: {self.account_id}): Error sending subscriptions: {e}", exc_info=True)
+            self.apply_subscription_event("subscription_send_failed")
             self._set_connection_state(StreamConnectionState.ERROR, f"Subscription send error: {type(e).__name__}")
 
 
@@ -316,6 +426,7 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
         self.logger.info(f"UserHubStream (Acct: {self.account_id}): Stop called. Reason: '{reason_for_stop}'. Current state: {self.connection_status.name}")
         
         # Allow stop even if in error or intermediate state to ensure cleanup
+        self.apply_subscription_event("explicit_stop")
         self._set_connection_state(StreamConnectionState.STOPPING, reason_for_stop)
         
         if self.connection:

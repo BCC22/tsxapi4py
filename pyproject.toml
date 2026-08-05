@@ -40,8 +40,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/yourusername/tsxapipy" # Replace with your actual repo URL
-Repository = "https://github.com/yourusername/tsxapipy"
+Homepage = "https://github.com/BCC22/tsxapi4py"
+Repository = "https://github.com/BCC22/tsxapi4py"
 # Documentation = "https://yourusername.github.io/tsxapipy" # If you host docs
 
 # Optional: Entry points for CLI scripts

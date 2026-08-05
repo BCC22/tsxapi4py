@@ -373,6 +373,18 @@ class OrderPlacer:
             logger.error(f"Unexpected error fetching details for order ID {order_id_to_find}: {e_get_details}", exc_info=True)
             return None
 
+    def place_native_bracket_order(
+        self, request: schemas.NativeBracketRequest
+    ) -> schemas.OrderPlacementOutcome:
+        """Place a native bracket order using outcome-normalized APIClient path."""
+        return self.api_client.place_order_with_outcome(request)
+
+    def modify_bracket_stop(
+        self, request: schemas.ModifyBracketStopRequest
+    ) -> schemas.OrderModifyOutcome:
+        """Modify bracket stop price via outcome-normalized APIClient path."""
+        return self.api_client.modify_bracket_stop(request)
+
 def place_order_simulated(decision: str, contract_id: str, size: int = 1, account_id: Optional[int] = None):
     """
     Simulates placing an order and logs the action. Does not interact with an API.
