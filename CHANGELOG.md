@@ -4,8 +4,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased] - YYYY-MM-DD 
-### Added
-- Placeholder for future changes.
+### Changed (breaking) - explicit configuration (MMF_SDK_CONFIG_EXPLICIT_1)
+- `tsxapipy.config` no longer reads the process environment or any `.env` file, and no longer logs at import. There is
+  no default environment. Endpoints and credentials exist only in an immutable, validated `Settings`, installed once
+  per process with `configure(settings)`; build it with `settings_for("LIVE" | "DEMO", username=..., api_key=...)` or
+  `settings_from_environ(mapping)`, which reads only the `TSXAPIPY_*` keys of the mapping it is given.
+- `authenticate()`, `APIClient`, `DataStream`, `UserHubStream` (both classes), `BaseStream` and `DataManager` read
+  `get_settings()` first and raise `ConfigurationError` when the SDK is not configured.
+- The per-call parameters `authenticate(username, api_key)`, `APIClient(api_base_url, reauth_username,
+  reauth_api_key)`, `APIClient.initial_authenticate_app(api_url)` and `BaseStream(hub_url)` are kept in place but are
+  refused when not `None`. `BaseStream` selects its hub with the new keyword `hub="market" | "user"`.
+- `APIClient` no longer stores re-authentication credentials; re-authentication reads the configured `Settings`.
+  `default_token_lifetime_hours=None` (the new default) uses `Settings.default_token_lifetime_hours`.
+- The legacy module names (`config.API_URL`, `USERNAME`, `API_KEY`, `MARKET_HUB_URL`, `USER_HUB_URL`, `CONTRACT_ID`,
+  `ACCOUNT_ID_TO_WATCH`, `ACCOUNT_ID_TO_WATCH_STR`, `TRADING_ENV_SETTING`, `TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES`,
+  `DEFAULT_TOKEN_LIFETIME_HOURS`) and the package names `DEFAULT_CONFIG_CONTRACT_ID`,
+  `DEFAULT_CONFIG_ACCOUNT_ID_TO_WATCH`, `TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES` are served lazily from the configured
+  `Settings` and raise `ConfigurationError` when unconfigured. They are no longer in `__all__`.
+- Removed the import-time log calls in `real_time/data_stream.py` and `api/contract_utils.py` (the latter notice is now
+  logged once, at first use).
+- Credential-bearing requests (key login in `authenticate()`, `APIClient` re-authentication, and
+  `APIClient.initial_authenticate_app`) now go only through the new `tsxapipy.api.credential_http` module. Their
+  failures raise `AuthenticationError` whose message holds only a fixed description, the HTTP status, the exception
+  type name, field locations or the numeric API `errorCode` - never exception text, response bodies, the API's
+  `errorMessage` or request content - and which has no `__cause__` or `__context__`. Error messages from these paths
+  are therefore shorter than before. Re-authentication no longer goes through `_post_request`.
+- `AuthLoginKeyRequest.api_key`, `AuthLoginAppRequest.password`/`verify_key`, `AuthResponse.token` and
+  `AuthValidateResponse.new_token` are excluded from model `repr`. The `_post_request` debug log no longer shows any
+  part of the bearer token.
+- Session tokens are accepted only as well-formed header values (1-8192 visible ASCII characters): a login or
+  re-authentication response with any other token fails with `AuthenticationError`, a `/validate` response issuing one
+  is treated as a failed validation, and `APIClient(initial_token=...)` raises `ValueError`.
+- `APIClient` request paths (`_post_request`, token validation, token refresh, `_post_request_for_outcome` error
+  text) withhold any server-controlled text - response bodies, `errorMessage`, reason phrases, exception text - that
+  shares a 4-character window with the current or a previous session token or the configured username/API key; it is
+  replaced by a fixed marker, and an exception carrying such text is not chained. These paths now raise outside their
+  `except` blocks, so exceptions they raise have no `__context__`; `__cause__` is still the transport exception when
+  its text discloses nothing. A failed re-authentication after HTTP 401 raises `APIHttpError` caused by the 401,
+  without the `AuthenticationError` in its chain. `/validate` failures are logged without pydantic error text.
+  In these methods an exception handler only binds the caught exception; the failure is interpreted outside it, and
+  if the interpretation itself fails (for example an unparseable error body) `APIError` is raised with the Python
+  exception type only. A response that is not a JSON object now raises `APIError("... response is not a JSON
+  object")` instead of an `APIError` carrying `AttributeError` text.
+- `UserHubStream.update_token` no longer logs token prefixes.
+- The API `errorCode` is rendered in error text only when it is a number from 0 to 999; any other value is shown as
+  `unavailable` (a longer digit run could be part of a credential or token).
+- `settings_from_environ` accepts `TSXAPIPY_ACCOUNT_ID` only as ASCII digits (a positive integer).
+- The scripts under `examples/` and `scripts/`, and the tests under `tests/integration/` and `tests/error_codes/`, are
+  unchanged and still assume the old environment-driven configuration; they must call `configure()` before use.
+- Dependency metadata and the version (`0.4.0`) are unchanged.
 
 ## [0.4.0] - 2025-05-18
 *(This version reflects significant changes to Real-Time Stream authentication and stability, plus ongoing enhancements)*

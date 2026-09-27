@@ -24,7 +24,7 @@ from tsxapipy.api.client import APIClient
 from tsxapipy.pipeline.candle_aggregator import LiveCandleAggregator 
 from tsxapipy.real_time.data_stream import DataStream 
 from tsxapipy.real_time.stream_state import StreamConnectionState 
-from tsxapipy.config import ACCOUNT_ID_TO_WATCH as DEFAULT_DM_ACCOUNT_ID 
+from tsxapipy.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -59,18 +59,10 @@ class DataManager:
             account_id_for_history: Account ID for historical data calls.
             max_candles_to_store: Max number of candles to keep per timeframe.
         """
+        # MMF_SDK_CONFIG_EXPLICIT_1: the default account comes only from the configured Settings, read first.
+        # Settings validation guarantees account_id is None or a positive int.
+        parsed_default_dm_account_id: Optional[int] = get_settings().account_id
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}") # More specific logger name
-        
-        # Handle account_id_for_history parsing from config if not directly provided
-        parsed_default_dm_account_id: Optional[int] = None
-        if isinstance(DEFAULT_DM_ACCOUNT_ID, int) and DEFAULT_DM_ACCOUNT_ID > 0:
-            parsed_default_dm_account_id = DEFAULT_DM_ACCOUNT_ID
-        elif isinstance(DEFAULT_DM_ACCOUNT_ID, str) and DEFAULT_DM_ACCOUNT_ID.strip():
-            try:
-                val = int(DEFAULT_DM_ACCOUNT_ID)
-                if val > 0: parsed_default_dm_account_id = val
-            except ValueError:
-                self.logger.warning(f"Could not parse DEFAULT_DM_ACCOUNT_ID ('{DEFAULT_DM_ACCOUNT_ID}') to a positive int.")
         
         self.account_id_for_history = account_id_for_history if isinstance(account_id_for_history, int) and account_id_for_history > 0 \
                                      else parsed_default_dm_account_id

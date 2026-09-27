@@ -7,15 +7,13 @@ import time
 from typing import Dict, Any, Callable, Optional, List
 
 from signalrcore.hub_connection_builder import HubConnectionBuilder
-from tsxapipy.config import MARKET_HUB_URL
+from tsxapipy.config import get_settings
 from tsxapipy.api import APIClient 
 from .stream_state import StreamConnectionState
 from signalrcore.messages.completion_message import CompletionMessage
 import uuid
 
 logger = logging.getLogger(__name__)
-
-logger.critical("!!! LOADING DataStream class definition from data_stream.py - VERSION CHECK: HAS START METHOD !!!")
 
 # Callback type aliases
 # The DataStream user will provide callbacks that expect the actual data payload (e.g., Dict for quote)
@@ -46,6 +44,8 @@ class DataStream:
         auto_subscribe_trades: bool = False,
         auto_subscribe_depth: bool = True # Defaulting to False as it can be verbose
     ):
+        # MMF_SDK_CONFIG_EXPLICIT_1: the market hub endpoint comes only from the configured Settings, read first.
+        self._market_hub_url: str = get_settings().market_hub_url
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}[{contract_id_to_subscribe}]") # Instance specific logger
         
         self.api_client = api_client
@@ -85,13 +85,8 @@ class DataStream:
         self.logger.info(f"DataStream initialized for contract: {self.contract_id_subscribed}")
 
     def _prepare_websocket_url_base(self):
-        if MARKET_HUB_URL.startswith("https://"):
-            self._wss_hub_url_no_token = "wss://" + MARKET_HUB_URL[len("https://"):]
-        elif MARKET_HUB_URL.startswith("http://"):
-            self._wss_hub_url_no_token = "ws://" + MARKET_HUB_URL[len("http://"):]
-        else:
-            self.logger.warning(f"MARKET_HUB_URL '{MARKET_HUB_URL}' does not start with http(s). Using as is for wss base.")
-            self._wss_hub_url_no_token = MARKET_HUB_URL
+        # Settings validation guarantees an https:// URL.
+        self._wss_hub_url_no_token = "wss://" + self._market_hub_url[len("https://"):]
         self.logger.debug(f"DataStream (Contract: {self.contract_id_subscribed}): Prepared base WebSocket URL: {self._wss_hub_url_no_token}")
 
     def _refresh_auth_token_and_url(self): # Renamed from _refresh_auth_token

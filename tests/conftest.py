@@ -20,6 +20,18 @@ def configure_pythonpath_for_tests():
         sys.path.insert(0, src_dir)
     # print(f"Pytest conftest: Added to sys.path: {src_dir}") # For debugging if needed
 
+
+@pytest.fixture(scope="session", autouse=True)
+def configure_tsxapipy_for_unit_tests(configure_pythonpath_for_tests):
+    """
+    MMF_SDK_CONFIG_EXPLICIT_1: the SDK has no default environment, so the test session installs one explicit, inert
+    configuration once. The API URL is the non-routable test host the unit tests always used; the credentials are
+    placeholders, never real. There is no reset hook; tests that need other settings, or none, run in a cold
+    subprocess (see tests/unit/test_config_explicit.py).
+    """
+    from tsxapipy.config import configure, settings_for  # pylint: disable=import-outside-toplevel
+    configure(settings_for("DEMO", api_url="https://unit.test", username="unit", api_key="unit"))
+
 # Example of another fixture you might use:
 # @pytest.fixture
 # def mock_api_token():

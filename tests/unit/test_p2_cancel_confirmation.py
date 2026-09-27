@@ -21,7 +21,6 @@ def _client() -> APIClient:
     return APIClient(
         initial_token="unit-test-token",
         token_acquired_at=datetime.now(timezone.utc),
-        api_base_url="https://unit.test",
     )
 
 

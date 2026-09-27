@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from typing import Optional, Callable, Any, Dict, List, Union
 
 from tsxapipy.api import APIClient
+from tsxapipy.config import get_settings, refuse_overrides
 from .stream_state import StreamConnectionState
 from signalrcore.hub_connection_builder import HubConnectionBuilder
 
@@ -13,17 +14,29 @@ logger = logging.getLogger(__name__)
 class BaseStream:
     """Base class for SignalR stream connections to TopStep hubs."""
     
-    def __init__(self, api_client: APIClient, hub_url: str, on_error: Optional[Callable[[Any], None]] = None):
+    def __init__(self, api_client: APIClient, hub_url: Optional[str] = None,
+                 on_error: Optional[Callable[[Any], None]] = None, *, hub: Optional[str] = None):
         """
         Initialize the base stream.
         
         Args:
             api_client: APIClient instance for authentication
-            hub_url: URL of the SignalR hub
+            hub_url: Refused if not None (MMF_SDK_CONFIG_EXPLICIT_1, C-3). Kept in its original position so that a
+                positional URL is refused rather than silently rebound.
             on_error: Optional callback for error handling
+            hub: Which configured hub to use, 'market' or 'user'. The URL comes from the configured Settings.
         """
+        settings = get_settings()
+        refuse_overrides(hub_url=hub_url)
+        if hub == "market":
+            resolved_hub_url = settings.market_hub_url
+        elif hub == "user":
+            resolved_hub_url = settings.user_hub_url
+        else:
+            from tsxapipy.api.exceptions import ConfigurationError  # pylint: disable=import-outside-toplevel
+            raise ConfigurationError("BaseStream requires hub='market' or hub='user'")
         self.api_client = api_client
-        self.hub_url = hub_url
+        self.hub_url = resolved_hub_url
         self.on_error = on_error
         self.connection = None
         self.connection_state = StreamConnectionState.DISCONNECTED

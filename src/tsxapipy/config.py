@@ -1,198 +1,223 @@
 # tsxapipy/config.py
-import os
+"""Explicit configuration for tsxapipy (MMF_SDK_CONFIG_EXPLICIT_1, C-1 to C-5).
+
+Importing this module has no side effects: it reads no environment variables, opens no files, loads no ``.env``,
+emits no log records and changes no logging configuration. Endpoints and credentials exist only in a validated,
+immutable :class:`Settings` installed once with :func:`configure`. Every SDK consumer obtains them from
+:func:`get_settings` at call time; there is no default environment and no per-call override.
+
+Typical use::
+
+    from tsxapipy.config import settings_for, configure
+    configure(settings_for("LIVE", username=..., api_key=...))
+"""
 import logging
-from typing import Any, Optional # List removed as it was unused in this file
+import math
+import threading
+import types
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
 
-from dotenv import load_dotenv, find_dotenv
+logger = logging.getLogger(__name__)
 
-# Import ConfigurationError locally when needed to break circular dependency
-# from tsxapipy.api.exceptions import ConfigurationError # No, do this inside functions/checks
-
-logger = logging.getLogger(__name__) # CORRECT: Get logger, do not configure
-
-# --- .env loading ---
-project_root_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-explicit_env_path = os.path.join(project_root_path, '.env')
-
-logger.debug("Config: Attempting to load .env from explicit path: %s", explicit_env_path)
-
-dotenv_path_to_load: Optional[str] = None
-if os.path.exists(explicit_env_path):
-    dotenv_path_to_load = explicit_env_path
-else:
-    logger.debug(
-        "Config: Explicit .env path '%s' not found. Using find_dotenv default search.",
-        explicit_env_path
-    )
-    try:
-        found_path = find_dotenv(usecwd=True, raise_error_if_not_found=False)
-        if found_path and os.path.exists(found_path):
-            dotenv_path_to_load = found_path
-    except Exception as e: # pylint: disable=broad-except
-        logger.warning("Config: Error during find_dotenv: %s. Will proceed without .env if not found.", e)
-
-
-if dotenv_path_to_load:
-    logger.info("Config: Attempting to load environment variables from: %s", dotenv_path_to_load)
-    loaded_successfully = load_dotenv(dotenv_path=dotenv_path_to_load, override=True)
-    if loaded_successfully:
-        logger.info("Config: Successfully loaded environment variables from: %s", dotenv_path_to_load)
-    else:
-        logger.warning(
-            "Config: python-dotenv reported no variables loaded from %s, "
-            "though the file was targeted. Check file content or permissions.",
-            dotenv_path_to_load
-        )
-else:
-    logger.warning(
-        "Config: No .env file found at project root or standard locations. "
-        "Relying on pre-existing system environment variables if any."
-    )
-
-
-# --- Define URL Sets ---
-URL_SETS = {
-    "LIVE": {
+# Endpoint table, carried over byte-for-byte from bf50e5d. Read-only.
+URL_SETS = types.MappingProxyType({
+    "LIVE": types.MappingProxyType({
         "api": "https://api.topstepx.com",
         "market_hub": "https://rtc.topstepx.com/hubs/market",
         "user_hub": "https://rtc.topstepx.com/hubs/user",
-    },
-    "DEMO": {
+    }),
+    "DEMO": types.MappingProxyType({
         "api": "https://gateway-api-demo.s2f.projectx.com",
         "market_hub": "https://gateway-rtc-demo.s2f.projectx.com/hubs/market",
         "user_hub": "https://gateway-rtc-demo.s2f.projectx.com/hubs/user",
-    }
+    }),
+})
+
+# Unused legacy constant kept for compatibility (it was never derived from the environment).
+API_BASE_URL = "https://api.tsxapi.com"
+
+DEFAULT_TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES = 30
+DEFAULT_TOKEN_LIFETIME_HOURS_VALUE = 23.5
+
+ENVIRON_KEYS = ("TSXAPIPY_ENVIRONMENT", "TSXAPIPY_USERNAME", "TSXAPIPY_API_KEY", "TSXAPIPY_API_URL",
+                "TSXAPIPY_MARKET_HUB_URL", "TSXAPIPY_USER_HUB_URL", "TSXAPIPY_CONTRACT_ID", "TSXAPIPY_ACCOUNT_ID")
+
+
+def _config_error(message: str) -> Exception:
+    # Imported lazily: tsxapipy.api imports this module, so a module-level import would be circular.
+    from tsxapipy.api.exceptions import ConfigurationError  # pylint: disable=import-outside-toplevel
+    return ConfigurationError(message)
+
+
+def _check_url(name: str, value: Any) -> None:
+    if not isinstance(value, str) or not value:
+        raise _config_error("Settings.%s must be a non-empty string" % name)
+    if value != value.strip() or any(c.isspace() for c in value):
+        raise _config_error("Settings.%s must not contain whitespace" % name)
+    parts = urlsplit(value)
+    if parts.scheme != "https" or not parts.hostname:
+        raise _config_error("Settings.%s must be an https:// URL with a host" % name)
+    if "@" in parts.netloc:
+        raise _config_error("Settings.%s must not contain userinfo" % name)
+
+
+def _validate(s: "Settings") -> None:
+    """The single validator (C-2). Messages never contain credential values."""
+    if s.environment not in URL_SETS:
+        raise _config_error("Settings.environment must be one of %s" % sorted(URL_SETS))
+    for name in ("api_url", "market_hub_url", "user_hub_url"):
+        _check_url(name, getattr(s, name))
+    for name in ("username", "api_key"):
+        v = getattr(s, name)
+        if v is not None and (not isinstance(v, str) or not v or v != v.strip()):
+            raise _config_error("Settings.%s must be None or a non-empty string without surrounding whitespace"
+                                % name)
+    if (s.username is None) != (s.api_key is None):
+        raise _config_error("Settings.username and Settings.api_key must both be set or both be None")
+    if s.contract_id is not None and (not isinstance(s.contract_id, str) or not s.contract_id.strip()):
+        raise _config_error("Settings.contract_id must be None or a non-empty string")
+    if s.account_id is not None and (isinstance(s.account_id, bool) or not isinstance(s.account_id, int)
+                                     or s.account_id <= 0):
+        raise _config_error("Settings.account_id must be None or a positive int")
+    m = s.token_expiry_safety_margin_minutes
+    if isinstance(m, bool) or not isinstance(m, int) or m <= 0:
+        raise _config_error("Settings.token_expiry_safety_margin_minutes must be a positive int")
+    h = s.default_token_lifetime_hours
+    if isinstance(h, bool) or not isinstance(h, (int, float)) or not math.isfinite(h) or not h > 0:
+        raise _config_error("Settings.default_token_lifetime_hours must be a positive number")
+    if m >= h * 60:
+        raise _config_error("Settings.token_expiry_safety_margin_minutes must be shorter than the token lifetime")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Validated, immutable SDK configuration. Credentials are excluded from repr()."""
+    environment: str
+    api_url: str
+    market_hub_url: str
+    user_hub_url: str
+    username: Optional[str] = field(default=None, repr=False)
+    api_key: Optional[str] = field(default=None, repr=False)
+    contract_id: Optional[str] = None
+    account_id: Optional[int] = None
+    token_expiry_safety_margin_minutes: int = DEFAULT_TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES
+    default_token_lifetime_hours: float = DEFAULT_TOKEN_LIFETIME_HOURS_VALUE
+
+    def __post_init__(self) -> None:
+        _validate(self)
+
+    @property
+    def has_credentials(self) -> bool:
+        return self.username is not None and self.api_key is not None
+
+
+def settings_for(environment: str, *, username: Optional[str] = None, api_key: Optional[str] = None,
+                 contract_id: Optional[str] = None, account_id: Optional[int] = None,
+                 api_url: Optional[str] = None, market_hub_url: Optional[str] = None,
+                 user_hub_url: Optional[str] = None,
+                 token_expiry_safety_margin_minutes: int = DEFAULT_TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES,
+                 default_token_lifetime_hours: float = DEFAULT_TOKEN_LIFETIME_HOURS_VALUE) -> Settings:
+    """Build Settings for an environment. An endpoint argument that is omitted (None) takes the URL_SETS value; an
+    endpoint argument that is supplied is validated like any other value (an empty string is invalid)."""
+    if not isinstance(environment, str) or environment not in URL_SETS:
+        raise _config_error("environment must be one of %s" % sorted(URL_SETS))
+    row = URL_SETS[environment]
+    return Settings(
+        environment=environment,
+        api_url=row["api"] if api_url is None else api_url,
+        market_hub_url=row["market_hub"] if market_hub_url is None else market_hub_url,
+        user_hub_url=row["user_hub"] if user_hub_url is None else user_hub_url,
+        username=username, api_key=api_key, contract_id=contract_id, account_id=account_id,
+        token_expiry_safety_margin_minutes=token_expiry_safety_margin_minutes,
+        default_token_lifetime_hours=default_token_lifetime_hours,
+    )
+
+
+def settings_from_environ(mapping: Mapping[str, str]) -> Settings:
+    """Build Settings from the TSXAPIPY_* entries of the given mapping (for example a copy of os.environ). Only keys
+    beginning with TSXAPIPY_ are examined; an unrecognised TSXAPIPY_* key is refused; TSXAPIPY_ENVIRONMENT is
+    required. This function never reads the process environment itself and never reads a file."""
+    keys = [k for k in mapping.keys() if isinstance(k, str) and k.startswith("TSXAPIPY_")]
+    unknown = sorted(k for k in keys if k not in ENVIRON_KEYS)
+    if unknown:
+        raise _config_error("unrecognised TSXAPIPY_* variable(s): %s" % unknown)
+    if "TSXAPIPY_ENVIRONMENT" not in keys:
+        raise _config_error("TSXAPIPY_ENVIRONMENT is required")
+    acct = mapping.get("TSXAPIPY_ACCOUNT_ID")
+    if acct is not None:
+        # Parsed without try/except so that no exception carrying the raw value is chained to the error raised here.
+        text = acct.strip() if isinstance(acct, str) else ""
+        if not (text.isascii() and text.isdigit()):
+            raise _config_error("TSXAPIPY_ACCOUNT_ID must be a positive integer")
+        acct = int(text)
+    return settings_for(
+        mapping["TSXAPIPY_ENVIRONMENT"],
+        username=mapping.get("TSXAPIPY_USERNAME"), api_key=mapping.get("TSXAPIPY_API_KEY"),
+        contract_id=mapping.get("TSXAPIPY_CONTRACT_ID"), account_id=acct,
+        api_url=mapping.get("TSXAPIPY_API_URL"), market_hub_url=mapping.get("TSXAPIPY_MARKET_HUB_URL"),
+        user_hub_url=mapping.get("TSXAPIPY_USER_HUB_URL"),
+    )
+
+
+_LOCK = threading.Lock()
+_SETTINGS: Optional[Settings] = None
+
+
+def configure(settings: Settings) -> Settings:
+    """Install the process-wide Settings once. Re-validates (C-2). A second call with equal settings is a no-op; with
+    different settings it raises."""
+    global _SETTINGS  # pylint: disable=global-statement
+    if type(settings) is not Settings:  # pylint: disable=unidiomatic-typecheck
+        raise _config_error("configure() requires a tsxapipy.config.Settings instance")
+    _validate(settings)
+    with _LOCK:
+        if _SETTINGS is None:
+            _SETTINGS = settings
+        elif _SETTINGS != settings:
+            raise _config_error("tsxapipy is already configured with different settings")
+        return _SETTINGS
+
+
+def get_settings() -> Settings:
+    """Return the configured Settings, or raise ConfigurationError if configure() has not been called."""
+    s = _SETTINGS
+    if s is None:
+        raise _config_error("tsxapipy is not configured; call tsxapipy.config.configure(...) first")
+    return s
+
+
+def is_configured() -> bool:
+    return _SETTINGS is not None
+
+
+def refuse_overrides(**supplied: Any) -> None:
+    """C-3: legacy per-call endpoint/credential parameters are refused when not None (by position or keyword)."""
+    bad = sorted(k for k, v in supplied.items() if v is not None)
+    if bad:
+        raise _config_error("per-call %s refused: pass endpoints and credentials via configure()" % ", ".join(bad))
+
+
+# C-4: legacy module attributes, served from the configured Settings at access time (PEP 562). They raise
+# ConfigurationError when unconfigured, so an import-order error fails at the first access.
+_LEGACY = {
+    "API_URL": lambda s: s.api_url,
+    "MARKET_HUB_URL": lambda s: s.market_hub_url,
+    "USER_HUB_URL": lambda s: s.user_hub_url,
+    "USERNAME": lambda s: s.username,
+    "API_KEY": lambda s: s.api_key,
+    "CONTRACT_ID": lambda s: s.contract_id,
+    "ACCOUNT_ID_TO_WATCH": lambda s: s.account_id,
+    "ACCOUNT_ID_TO_WATCH_STR": lambda s: None if s.account_id is None else str(s.account_id),
+    "TRADING_ENV_SETTING": lambda s: s.environment,
+    "TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES": lambda s: s.token_expiry_safety_margin_minutes,
+    "DEFAULT_TOKEN_LIFETIME_HOURS": lambda s: s.default_token_lifetime_hours,
 }
 
-# --- Environment Selection ---
-TRADING_ENV_SETTING = os.getenv("TRADING_ENVIRONMENT", "DEMO").upper()
-if TRADING_ENV_SETTING not in URL_SETS:
-    logger.warning(
-        "Config: Invalid TRADING_ENVIRONMENT '%s' found in environment. "
-        "Defaulting to 'DEMO'. Valid options are: %s",
-        TRADING_ENV_SETTING,
-        list(URL_SETS.keys())
-    )
-    TRADING_ENV_SETTING = "DEMO"
-# Logging of TRADING_ENV_SETTING moved after credential checks to avoid premature exit issue
-selected_urls = URL_SETS[TRADING_ENV_SETTING]
 
-# --- Core API credentials ---
-API_KEY = os.getenv("API_KEY")
-USERNAME = os.getenv("USERNAME")
-
-# --- Modified Config Check: Warn instead of raising error immediately ---
-# The authenticate() function will now be responsible for raising ConfigurationError
-# if credentials are not provided either as arguments or found in these config vars.
-if not API_KEY:
-    # pylint: disable=import-outside-toplevel
-    # from tsxapipy.api.exceptions import ConfigurationError # Error raising moved to authenticate()
-    msg = (
-        "Config WARNING: API_KEY is not set in .env file or environment variables. "
-        "Authentication will fail unless API_KEY is provided programmatically to authenticate()."
-    )
-    logger.warning(msg)
-    # raise ConfigurationError(msg) # Removed raise
-
-if not USERNAME:
-    # pylint: disable=import-outside-toplevel
-    # from tsxapipy.api.exceptions import ConfigurationError # Error raising moved to authenticate()
-    msg = (
-        "Config WARNING: USERNAME is not set in .env file or environment variables. "
-        "Authentication will fail unless USERNAME is provided programmatically to authenticate()."
-    )
-    logger.warning(msg)
-    # raise ConfigurationError(msg) # Removed raise
-
-# Now log the active environment
-logger.info("Config: TRADING_ENVIRONMENT active: '%s'.", TRADING_ENV_SETTING)
-
-
-# --- Final Endpoint URLs (allowing overrides) ---
-API_URL = os.getenv("API_BASE_URL_OVERRIDE_ENV") or selected_urls["api"]
-MARKET_HUB_URL = os.getenv("MARKET_HUB_URL_OVERRIDE_ENV") or selected_urls["market_hub"]
-USER_HUB_URL = os.getenv("USER_HUB_URL_OVERRIDE_ENV") or selected_urls["user_hub"]
-
-# --- Other Optional Configurations ---
-CONTRACT_ID = os.getenv("CONTRACT_ID")
-
-ACCOUNT_ID_TO_WATCH_STR = os.getenv("ACCOUNT_ID_TO_WATCH")
-ACCOUNT_ID_TO_WATCH: Optional[int] = None
-if ACCOUNT_ID_TO_WATCH_STR and ACCOUNT_ID_TO_WATCH_STR.strip():
-    try:
-        ACCOUNT_ID_TO_WATCH = int(ACCOUNT_ID_TO_WATCH_STR)
-        logger.debug(
-            "Config: Converted ACCOUNT_ID_TO_WATCH to integer: %s",
-            ACCOUNT_ID_TO_WATCH
-        )
-    except ValueError:
-        logger.warning(
-            "Config: ACCOUNT_ID_TO_WATCH ('%s') from env is not a valid integer. Setting to None.",
-            ACCOUNT_ID_TO_WATCH_STR
-        )
-else:
-    logger.debug(
-        "Config: ACCOUNT_ID_TO_WATCH not found, empty, or whitespace in environment variables."
-    )
-
-
-# --- Token Management Configuration ---
-TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES = int(os.getenv("TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES", "30"))
-DEFAULT_TOKEN_LIFETIME_HOURS = float(os.getenv("DEFAULT_TOKEN_LIFETIME_HOURS", "23.5"))
-
-
-# --- Logging of final effective configuration values ---
-def _log_config_var(var_name: str, var_value: Any,
-                    is_sensitive: bool = False, is_url: bool = False):
-    """
-    Helper function to log configuration variables, obscuring sensitive ones.
-
-    Args:
-        var_name (str): The name of the configuration variable.
-        var_value (Any): The value of the configuration variable.
-        is_sensitive (bool, optional): If True, the value will be obscured in logs.
-                                       Defaults to False.
-        is_url (bool, optional): If True, logs at INFO level, otherwise DEBUG
-                                 (unless TRADING_ENV_SETTING). Defaults to False.
-    """
-    if var_value is not None:
-        val_str = str(var_value)
-        display_value = val_str
-        if is_sensitive:
-            if len(val_str) > 4:
-                display_value = f"{'*' * (len(val_str) - 4)}{val_str[-4:]}"
-            else:
-                display_value = "***"
-        log_level = logging.INFO if is_url or var_name in ["TRADING_ENV_SETTING"] else logging.DEBUG
-        logger.log(log_level, "Config: Effective %s: %s", var_name, display_value)
-    else:
-        logger.debug("Config: %s is not set or resolved to None.", var_name)
-
-logger.info("--- Effective Runtime Configuration ---")
-_log_config_var("TRADING_ENV_SETTING", TRADING_ENV_SETTING)
-_log_config_var("API_KEY", API_KEY, is_sensitive=True) # Kept original logging for these
-_log_config_var("USERNAME", USERNAME)                 # as they still represent the config-loaded values
-_log_config_var("API_URL", API_URL, is_url=True)
-_log_config_var("MARKET_HUB_URL", MARKET_HUB_URL, is_url=True)
-_log_config_var("USER_HUB_URL", USER_HUB_URL, is_url=True)
-_log_config_var("CONTRACT_ID (default)", CONTRACT_ID)
-_log_config_var("ACCOUNT_ID_TO_WATCH (default)", ACCOUNT_ID_TO_WATCH)
-_log_config_var("TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES", TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES)
-_log_config_var("DEFAULT_TOKEN_LIFETIME_HOURS", DEFAULT_TOKEN_LIFETIME_HOURS)
-logger.info("--- End of Effective Runtime Configuration ---")
-
-
-# --- Contextual Warnings for Optional Variables ---
-if not CONTRACT_ID:
-    logger.debug(
-        "Config: Optional default CONTRACT_ID is not set. "
-        "Scripts needing it may require CLI arg or will fail if it's mandatory for them."
-    )
-if ACCOUNT_ID_TO_WATCH is None:
-    logger.debug(
-        "Config: Optional default ACCOUNT_ID_TO_WATCH is not set or was invalid. "
-        "Scripts needing it may require CLI arg or will fail if it's mandatory for them."
-    )
-
-# API configuration
-API_BASE_URL = "https://api.tsxapi.com"  # Default API base URL
+def __getattr__(name: str) -> Any:
+    getter = _LEGACY.get(name)
+    if getter is None:
+        raise AttributeError("module %r has no attribute %r" % (__name__, name))
+    return getter(get_settings())

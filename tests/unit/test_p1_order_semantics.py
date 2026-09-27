@@ -13,7 +13,6 @@ def _client_with_spy_response():
     client = APIClient(
         initial_token="unit-test-token",
         token_acquired_at=datetime.now(timezone.utc),
-        api_base_url="https://unit.test",
     )
     client._post_request = Mock(
         return_value={

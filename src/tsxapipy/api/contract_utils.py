@@ -35,14 +35,23 @@ CONTRACT_ID_CACHE: Dict[Tuple[str, int, int], Tuple[str, Optional[int]]] = {}
 API_NUMERIC_ID_FIELD_PYTHONIC = "instrument_id" # Pythonic field name in schemas.Contract
 
 
-if API_NUMERIC_ID_FIELD_PYTHONIC == "instrument_id": # Log initial assumption clearly
-    logger.info(
-        "ContractUtils: Using Pydantic model field '%s' (corresponds to API alias 'instrumentId') "
-        "for numeric contract IDs from contract search results. "
-        "**This relies on the Pydantic schema and underlying API field being correct.** "
-        "If this field is incorrect or not present in API response, numeric ID resolution may yield None.",
-        API_NUMERIC_ID_FIELD_PYTHONIC
-    )
+# MMF_SDK_CONFIG_EXPLICIT_1 (C-5): the assumption notice is logged once at first use, not at import.
+_NUMERIC_ID_NOTICE_LOGGED = False
+
+
+def _log_numeric_id_notice_once() -> None:
+    global _NUMERIC_ID_NOTICE_LOGGED  # pylint: disable=global-statement
+    if _NUMERIC_ID_NOTICE_LOGGED:
+        return
+    _NUMERIC_ID_NOTICE_LOGGED = True
+    if API_NUMERIC_ID_FIELD_PYTHONIC == "instrument_id": # Log initial assumption clearly
+        logger.info(
+            "ContractUtils: Using Pydantic model field '%s' (corresponds to API alias 'instrumentId') "
+            "for numeric contract IDs from contract search results. "
+            "**This relies on the Pydantic schema and underlying API field being correct.** "
+            "If this field is incorrect or not present in API response, numeric ID resolution may yield None.",
+            API_NUMERIC_ID_FIELD_PYTHONIC
+        )
 
 # pylint: disable=too-many-locals, too-many-branches, too-many-statements, too-many-nested-blocks
 def get_futures_contract_details(api_client: APIClient,
@@ -112,6 +121,7 @@ def get_futures_contract_details(api_client: APIClient,
             Returns None if critical errors occur (e.g., invalid month code).
             If API search fails, a fallback string ID is constructed, and numeric ID will be None.
     """
+    _log_numeric_id_notice_once()
     month_to_check = processing_date.month
     year_for_contract = processing_date.year
     target_contract_month: int

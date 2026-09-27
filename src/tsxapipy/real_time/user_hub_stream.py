@@ -7,7 +7,7 @@ from typing import Callable, Optional, Any, List, Dict
 
 from signalrcore.hub_connection_builder import HubConnectionBuilder # Make sure this is imported
 
-from tsxapipy.config import USER_HUB_URL 
+from tsxapipy.config import get_settings
 from tsxapipy.api import APIClient
 from tsxapipy.api.schemas import SubscriptionState, UserHubLivenessSnapshot
 from .stream_state import StreamConnectionState
@@ -57,6 +57,8 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
         """
         Initialize the UserHubStream.
         """
+        # MMF_SDK_CONFIG_EXPLICIT_1: the user hub endpoint comes only from the configured Settings, read first.
+        self._user_hub_url: str = get_settings().user_hub_url
         self.logger = logger # Use the module-level logger
         self.api_client = api_client
         self.account_id = account_id_to_watch # Store internally as self.account_id
@@ -99,14 +101,9 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
 
 
     def _prepare_websocket_url_base(self):
-        """Prepares the base WebSocket URL (wss://...) from USER_HUB_URL."""
-        if USER_HUB_URL.startswith("https://"):
-            self._wss_hub_url_no_token = "wss://" + USER_HUB_URL[len("https://"):]
-        elif USER_HUB_URL.startswith("http://"): # Less likely for production
-            self._wss_hub_url_no_token = "ws://" + USER_HUB_URL[len("http://"):]
-        else: # Assume it might already be a ws/wss or needs no change (less robust)
-            self.logger.warning(f"USER_HUB_URL '{USER_HUB_URL}' does not start with http(s). Using as is for wss base.")
-            self._wss_hub_url_no_token = USER_HUB_URL
+        """Prepares the base WebSocket URL (wss://...) from the configured user hub URL."""
+        # Settings validation guarantees an https:// URL.
+        self._wss_hub_url_no_token = "wss://" + self._user_hub_url[len("https://"):]
         self.logger.debug(f"UserHubStream: Prepared base WebSocket URL: {self._wss_hub_url_no_token}")
 
 
@@ -446,7 +443,9 @@ class UserHubStream: # Removed (BaseStream) for now to provide a self-contained 
             self.logger.error(f"UserHubStream (Acct: {self.account_id}): Attempted to update token with an empty new token. Ignoring.")
             return
         
-        self.logger.info(f"UserHubStream (Acct: {self.account_id}): Token update requested. Old token prefix: {self._current_token_for_url[:10] if self._current_token_for_url else 'None'}, New token prefix: {new_token[:10]}...")
+        # No part of either token is logged (MMF_SDK_CONFIG_EXPLICIT_1, O-1).
+        self.logger.info(f"UserHubStream (Acct: {self.account_id}): Token update requested "
+                         f"(current token {'present' if self._current_token_for_url else 'absent'}).")
 
         if new_token == self._current_token_for_url and self.connection_status == StreamConnectionState.CONNECTED:
             self.logger.debug(f"UserHubStream (Acct: {self.account_id}): Token update requested with the same token and stream already connected. No action taken.")

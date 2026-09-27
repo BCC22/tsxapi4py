@@ -28,10 +28,14 @@ from .trading import ( # <--- IMPORT FROM .trading
 
 from .api import schemas as api_schemas
 from .common.time_utils import UTC_TZ
-from .config import (
-    CONTRACT_ID as DEFAULT_CONFIG_CONTRACT_ID,
-    ACCOUNT_ID_TO_WATCH_STR as DEFAULT_CONFIG_ACCOUNT_ID_TO_WATCH,
-    TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES
+from .config import (  # explicit configuration API (MMF_SDK_CONFIG_EXPLICIT_1)
+    Settings,
+    settings_for,
+    settings_from_environ,
+    configure,
+    get_settings,
+    is_configured,
+    URL_SETS,
 )
 
 from .api.exceptions import (
@@ -63,9 +67,13 @@ __all__ = [
     'OrderPlacer', 
     'api_schemas', 
     'UTC_TZ', 
-    'DEFAULT_CONFIG_CONTRACT_ID',
-    'DEFAULT_CONFIG_ACCOUNT_ID_TO_WATCH', 
-    'TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES',
+    'Settings',
+    'settings_for',
+    'settings_from_environ',
+    'configure',
+    'get_settings',
+    'is_configured',
+    'URL_SETS',
 
     # Exported Exceptions
     'APIError',
@@ -86,3 +94,22 @@ __all__ = [
     'ORDER_STATUS_REJECTED',        # <--- ADD
     'ORDER_STATUS_WORKING',         # <--- ADD
 ]
+
+
+# Legacy configuration re-exports, served lazily from the configured Settings (PEP 562). They are no longer
+# evaluated at import time and are deliberately absent from __all__, so `import tsxapipy` and
+# `from tsxapipy import *` succeed before configure(); accessing one of these names before configure() raises
+# ConfigurationError.
+_LEGACY_CONFIG_EXPORTS = {
+    'DEFAULT_CONFIG_CONTRACT_ID': 'CONTRACT_ID',
+    'DEFAULT_CONFIG_ACCOUNT_ID_TO_WATCH': 'ACCOUNT_ID_TO_WATCH_STR',
+    'TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES': 'TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES',
+}
+
+
+def __getattr__(name):
+    target = _LEGACY_CONFIG_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError("module %r has no attribute %r" % (__name__, name))
+    from . import config as _config  # pylint: disable=import-outside-toplevel
+    return getattr(_config, target)

@@ -30,19 +30,19 @@ class BaseResponseModel(BaseModel):
 
 class AuthLoginKeyRequest(BaseRequestModel):
     user_name: str = Field(..., alias="userName")
-    api_key: str = Field(..., alias="apiKey")
+    api_key: str = Field(..., alias="apiKey", repr=False)  # credential: never in repr (MMF_SDK_CONFIG_EXPLICIT_1)
 
 class AuthLoginAppRequest(BaseRequestModel):
     user_name: str = Field(..., alias="userName")
-    password: str
+    password: str = Field(..., repr=False)  # credential: never in repr (MMF_SDK_CONFIG_EXPLICIT_1)
     app_id: str = Field(..., alias="appId")
-    verify_key: str = Field(..., alias="verifyKey")
+    verify_key: str = Field(..., alias="verifyKey", repr=False)  # credential: never in repr
 
 class AuthResponse(BaseResponseModel):
-    token: Optional[str] = None
+    token: Optional[str] = Field(None, repr=False)  # session token: never in repr (MMF_SDK_CONFIG_EXPLICIT_1)
 
 class AuthValidateResponse(BaseResponseModel):
-    new_token: Optional[str] = Field(None, alias="newToken")
+    new_token: Optional[str] = Field(None, alias="newToken", repr=False)  # session token: never in repr
 
 
 # --- Account Models ---

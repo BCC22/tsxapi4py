@@ -7,6 +7,7 @@ This module provides the APIClient class for making API requests.
 import logging
 import time
 import json # Added import for json
+from collections import deque
 from datetime import datetime, timedelta, timezone # Added timezone for _check_token_expiry
 from typing import Dict, Any, Optional, Tuple, List, Union
 
@@ -20,15 +21,7 @@ except ImportError:
     library_version = "0.0.0-unknown"
 
 
-from tsxapipy.config import (
-    API_URL,
-    # MARKET_HUB_URL, # Not used directly in APIClient for REST
-    # USER_HUB_URL,   # Not used directly in APIClient for REST
-    TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES,
-    DEFAULT_TOKEN_LIFETIME_HOURS,
-    USERNAME as CONFIG_USERNAME, # For re-authentication fallback
-    API_KEY as CONFIG_API_KEY    # For re-authentication fallback
-)
+from tsxapipy.config import get_settings, refuse_overrides
 from tsxapipy.common.time_utils import UTC_TZ
 from tsxapipy.api.exceptions import (
     APIError, AuthenticationError, APIHttpError, APIResponseParsingError,
@@ -39,6 +32,10 @@ from .error_mapper import map_api_error_response
 # Ensure schemas is imported correctly relative to client.py
 # If client.py is in tsxapipy/api/, and schemas.py is also in tsxapipy/api/, then:
 from . import schemas
+from .credential_http import (
+    WITHHELD, build_payload, exception_discloses, field_locations, numeric_code, parse_auth_response,
+    post_credential_request, secret_windows, token_is_well_formed, withhold,
+)
 # If client.py is in tsxapipy/ and schemas.py is in tsxapipy/api/, then:
 # from .api import schemas (this was in your original prompt, looks correct if client.py is one level up)
 # Given the traceback, schemas seems to be in tsxapipy/api/schemas.py, and client.py is tsxapipy/api/client.py
@@ -81,7 +78,7 @@ class APIClient:
                  read_timeout_sec: float = 30.0,    # Default read timeout
                  reauth_username: Optional[str] = None,
                  reauth_api_key: Optional[str] = None,
-                 default_token_lifetime_hours: float = DEFAULT_TOKEN_LIFETIME_HOURS
+                 default_token_lifetime_hours: Optional[float] = None
                 ):
         """
         Initializes the APIClient.
@@ -89,15 +86,25 @@ class APIClient:
         Args:
             initial_token (str): The initial authentication token.
             token_acquired_at (datetime): UTC datetime when the initial_token was acquired.
-            api_base_url (Optional[str]): Override for the API base URL. Defaults to config.
+            api_base_url: REFUSED when not None (C-3). The base URL comes from the configured Settings.
             connect_timeout_sec (float): Timeout for establishing a connection.
             read_timeout_sec (float): Timeout for receiving data after connection.
-            reauth_username (Optional[str]): Username to use for re-authentication. Falls back to config.
-            reauth_api_key (Optional[str]): API key for re-authentication. Falls back to config.
-            default_token_lifetime_hours (float): Assumed lifetime of a token if not otherwise known.
+            reauth_username: REFUSED when not None (C-3). Re-authentication reads the configured Settings.
+            reauth_api_key: REFUSED when not None (C-3).
+            default_token_lifetime_hours (Optional[float]): Assumed token lifetime; None uses the configured
+                Settings value.
         """
+        settings = get_settings()
+        refuse_overrides(api_base_url=api_base_url, reauth_username=reauth_username, reauth_api_key=reauth_api_key)
+        if default_token_lifetime_hours is None:
+            default_token_lifetime_hours = settings.default_token_lifetime_hours
+        elif isinstance(default_token_lifetime_hours, bool) or \
+                not isinstance(default_token_lifetime_hours, (int, float)) or not default_token_lifetime_hours > 0:
+            raise ValueError("default_token_lifetime_hours must be a positive number or None.")
         if not initial_token:
             raise ValueError("APIClient requires an initial_token.")
+        if not token_is_well_formed(initial_token):
+            raise ValueError("APIClient requires an initial_token that is a well-formed header value.")
         if not isinstance(token_acquired_at, datetime):
             raise ValueError("APIClient requires token_acquired_at to be a datetime object.")
         if token_acquired_at.tzinfo is None or token_acquired_at.tzinfo.utcoffset(token_acquired_at) != timedelta(0):
@@ -109,19 +116,17 @@ class APIClient:
                 logger.warning(f"APIClient: token_acquired_at was {token_acquired_at.tzinfo}, converting to UTC.")
                 token_acquired_at = token_acquired_at.astimezone(UTC_TZ)
 
-        self.base_url = api_base_url or API_URL # Use API_URL from config
+        self.base_url = settings.api_url
         self.session = requests.Session()
         
         self.connect_timeout = connect_timeout_sec
         self.read_timeout = read_timeout_sec
 
         self._token = initial_token
+        self._retired_tokens = deque(maxlen=8)   # previous tokens, withheld from disclosed text like the current one
         self._token_acquired_at = token_acquired_at
         self._token_lifetime = timedelta(hours=default_token_lifetime_hours)
 
-        self._reauth_username = reauth_username or CONFIG_USERNAME
-        self._reauth_api_key = reauth_api_key or CONFIG_API_KEY
-        
         self._update_headers()
 
         logger.info("APIClient initialized. Base URL: %s. Token acquired: %s",
@@ -142,20 +147,43 @@ class APIClient:
         
         # Calculate effective expiry based on acquisition time and lifetime
         # This is similar to _is_token_nearing_expiry logic
-        safety_margin = timedelta(minutes=TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES)
+        safety_margin = timedelta(minutes=get_settings().token_expiry_safety_margin_minutes)
         effective_expiry_time = self._token_acquired_at + self._token_lifetime - safety_margin
 
         if now >= effective_expiry_time:
             logger.info("Token is considered expired or nearing expiry by _check_token_expiry. Refreshing...")
+            caught: Optional[BaseException] = None
             try:
-                # This part needs to call the correct re-authentication mechanism
-                # _perform_re_authentication_internal() is the Pydantic-aware one.
                 self._perform_re_authentication_internal()
-                logger.info(f"Token refreshed by _check_token_expiry. New expiry check time based on lifetime.")
-            except Exception as e:
-                logger.error(f"Failed to refresh token via _check_token_expiry: {e}", exc_info=True)
-                raise AuthenticationError(f"Failed to refresh token: {e}") from e
+            except Exception as e:  # pylint: disable=broad-except
+                caught = e
+            if caught is not None:   # raised outside the except block: no __context__
+                failure = "%s: %s" % (type(caught).__name__, self._safe(caught))
+                logger.error("Failed to refresh token via _check_token_expiry: %s", failure)
+                raise AuthenticationError("Failed to refresh token: %s" % failure)
+            logger.info("Token refreshed by _check_token_expiry. New expiry check time based on lifetime.")
 
+
+    def _disclosure_windows(self):
+        """4-character windows of the current and retired tokens and of the configured credentials."""
+        values = [self._token, *self._retired_tokens]
+        try:
+            settings = get_settings()
+            values += [settings.username, settings.api_key]
+        except Exception:  # pylint: disable=broad-except
+            pass
+        return secret_windows(*values)
+
+    def _safe(self, text, windows=None) -> str:
+        """``text`` as str, or WITHHELD when it shares a 4-character window with a token or credential."""
+        return withhold(text, self._disclosure_windows() if windows is None else windows)
+
+    def _set_token(self, token: str):
+        """Install a new (already format-checked) token; the previous one is retired, not forgotten."""
+        if self._token and token != self._token:
+            self._retired_tokens.append(self._token)
+        self._token = token
+        self._update_headers()
 
     def _update_headers(self):
         """Updates session headers with the current token and standard headers."""
@@ -177,7 +205,7 @@ class APIClient:
 
     def _is_token_nearing_expiry(self) -> bool:
         """Checks if the current token is nearing its expiry time."""
-        safety_margin = timedelta(minutes=TOKEN_EXPIRY_SAFETY_MARGIN_MINUTES)
+        safety_margin = timedelta(minutes=get_settings().token_expiry_safety_margin_minutes)
         # Ensure _token_lifetime is a timedelta, which it is from __init__
         effective_expiry_time = self._token_acquired_at + self._token_lifetime - safety_margin
         is_nearing = datetime.now(UTC_TZ) >= effective_expiry_time
@@ -190,95 +218,88 @@ class APIClient:
         return is_nearing
 
     def _perform_re_authentication_internal(self):
-        """Performs full re-authentication using /api/Auth/loginKey."""
+        """Performs full re-authentication using /api/Auth/loginKey.
+
+        Credentials are read from the configured Settings at call time (N2-3). The request carries the API key, so it
+        goes through tsxapipy.api.credential_http (on this client's session): failures raise AuthenticationError with
+        no credential material, exception text or response content, chained to nothing."""
+        action_desc = "APIClient re-authentication with key"
         logger.info("Attempting APIClient re-authentication using /api/Auth/loginKey...")
-        if not self._reauth_username or not self._reauth_api_key:
+        settings = get_settings()
+        if not settings.has_credentials:
             raise AuthenticationError(
-                "Re-authentication credentials (USERNAME, API_KEY) not available to APIClient."
+                "Re-authentication credentials are not available in the configured Settings."
             )
-        try:
-            # Use the static method for initial authentication, assuming it's appropriate for re-auth with key
-            # Or, if /loginKey is a simple POST, call _post_request directly.
-            # Let's assume _post_request is the way for /loginKey.
-            login_key_payload = schemas.AuthLoginKeyRequest(
-                userName=self._reauth_username,
-                apiKey=self._reauth_api_key
-            ).model_dump(by_alias=True)
-
-            response_data = self._post_request(
-                "/api/Auth/loginKey",
-                login_key_payload,
-                is_validation_or_reauth_call=True # To bypass token check for this call
-            )
-            auth_response_model = schemas.AuthResponse.model_validate(response_data)
-
-            if not auth_response_model.success or not auth_response_model.token:
-                err_msg = auth_response_model.error_message or "Re-authentication with key failed or token missing."
-                logger.error(f"APIClient re-authentication with key failed: {err_msg} (Code: {auth_response_model.error_code})")
-                raise AuthenticationError(err_msg)
-            
-            self._token = auth_response_model.token
-            self._token_acquired_at = datetime.now(UTC_TZ)
-            self._update_headers()
-            logger.info(
-                "APIClient re-authenticated successfully with key. New token acquired at: %s",
-                self._token_acquired_at.isoformat()
-            )
-        except (APIError, ValidationError) as e: # Catch API or Pydantic validation errors
-            logger.error("APIClient re-authentication with key failed: %s", e)
-            raise AuthenticationError(f"Re-authentication with key failed: {e}") from e
-
+        login_key_payload = build_payload(action_desc, schemas.AuthLoginKeyRequest,
+                                          userName=settings.username, apiKey=settings.api_key)
+        data = post_credential_request(action_desc, f"{self.base_url}/api/Auth/loginKey", login_key_payload,
+                                       timeout=(self.connect_timeout, self.read_timeout), session=self.session)
+        auth_response_model = parse_auth_response(action_desc, data)   # the token is checked well-formed there
+        self._set_token(auth_response_model.token)
+        self._token_acquired_at = datetime.now(UTC_TZ)
+        logger.info(
+            "APIClient re-authenticated successfully with key. New token acquired at: %s",
+            self._token_acquired_at.isoformat()
+        )
 
     def _validate_current_token_internal(self) -> bool:
-        """Validates the current token via `/api/Auth/validate`."""
+        """Validates the current token via `/api/Auth/validate`.
+
+        The request carries the bearer token and the response may carry a new one, so nothing server-controlled is
+        logged except through the disclosure guard, no pydantic error text (which repeats input values) is logged,
+        and an issued token is installed only if it is a well-formed header value. Any failure returns False.
+        Exception handlers here only bind names; everything else happens outside them."""
         logger.info("Validating current token via /api/Auth/validate...")
-        response_dict: Optional[Dict[str, Any]] = None
+        response_dict: Any = None
+        caught: Optional[BaseException] = None
         try:
             response_dict = self._post_request("/api/Auth/validate", {},
                                                is_validation_or_reauth_call=True,
                                                per_request_timeout_override=(self.connect_timeout, 10.0))
-            
-            validate_response_model = schemas.AuthValidateResponse.model_validate(response_dict)
+        except Exception as e:  # pylint: disable=broad-except
+            caught = e
+        if caught is not None:
+            if isinstance(caught, APIHttpError):
+                failure = "HTTP error %s: %s" % (caught.status_code, self._safe(caught))
+            elif isinstance(caught, APIError):
+                failure = "%s: %s" % (type(caught).__name__, self._safe(caught))
+            else:
+                failure = "unexpected %s" % type(caught).__name__
+            logger.warning("Token validation via /validate failed (%s). Assuming token is invalid.", failure)
+            return False
 
-            if validate_response_model.success:
-                if validate_response_model.new_token and validate_response_model.new_token != self._token:
-                    logger.info("New token received from /validate. Updating client token.")
-                    self._token = validate_response_model.new_token
-                    # Update acquired_at only if a new token is actually set
-                    self._token_acquired_at = datetime.now(UTC_TZ) 
-                    self._update_headers()
-                else:
-                    # Even if no new token, if validation is successful,
-                    # consider the token "refreshed" in terms of its last known good state.
-                    # However, this doesn't extend its actual expiry from the server's perspective.
-                    # For simplicity, we might just update _token_acquired_at to reset the _is_token_nearing_expiry timer.
-                    logger.debug("Token confirmed valid by /validate, no new token issued. Refreshing client-side acquisition time.")
-                    self._token_acquired_at = datetime.now(UTC_TZ)
-                return True
-            
-            logger.warning(
-                "Token validation via /validate returned success=false. Error: %s",
-                validate_response_model.error_message or 'Unknown validation error'
-            )
+        model: Optional[schemas.AuthValidateResponse] = None
+        try:
+            model = schemas.AuthValidateResponse.model_validate(response_dict)
+        except Exception as e:  # pylint: disable=broad-except
+            caught = e
+        if caught is not None:
+            if isinstance(caught, ValidationError):
+                failure = "response did not match the expected schema (fields: %s)" % field_locations(caught)
+            else:
+                failure = "response could not be validated (%s)" % type(caught).__name__
+            logger.error("Failed to validate /Auth/validate response: %s", failure)
             return False
-        except ValidationError as e_val: # Pydantic validation error
-            raw_text = str(response_dict) if response_dict else "N/A"
-            logger.error("Failed to validate /Auth/validate response: %s. Raw response: %s", e_val, raw_text[:500])
-            return False 
-        except APIHttpError as e: 
-            # Assuming APIHttpError has response_text attribute if it's a custom one
-            response_text_detail = getattr(e, 'response_text', str(e))
-            logger.warning(
-                "Token validation failed with HTTP error %s. Assuming token is invalid. Details: %s",
-                e.status_code, response_text_detail
-            )
+
+        if not model.success:
+            code = numeric_code(getattr(model, "error_code", None))
+            logger.warning("Token validation via /validate returned success=false (errorCode %s): %s",
+                           code if code is not None else "unavailable",
+                           self._safe(getattr(model, "error_message", None) or "Unknown validation error"))
             return False
-        except APIError as e: 
-            logger.warning("Token validation API call failed: %s. Assuming token is invalid.", e)
-            return False
-        except Exception as e: 
-            logger.error("Unexpected error during token validation process: %s", e, exc_info=True)
-            return False 
+        new_token = model.new_token
+        if new_token and new_token != self._token:
+            if not token_is_well_formed(new_token):
+                logger.error("Token validation: the issued token is not a well-formed header value; "
+                             "treating the current token as invalid.")
+                return False
+            logger.info("New token received from /validate. Updating client token.")
+            self._set_token(new_token)
+            self._token_acquired_at = datetime.now(UTC_TZ)
+        else:
+            logger.debug("Token confirmed valid by /validate, no new token issued. Refreshing client-side acquisition time.")
+            self._token_acquired_at = datetime.now(UTC_TZ)
+        return True
 
     def _ensure_valid_token(self):
         """Ensures the current token is valid by checking expiry and re-authenticating if needed."""
@@ -299,152 +320,171 @@ class APIClient:
                       is_validation_or_reauth_call: bool = False,
                       per_request_timeout_override: Optional[Tuple[float, float]] = None,
                       allow_retry: bool = True,
-                     ) -> Dict[str, Any]: 
+                     ) -> Dict[str, Any]:
         """Internal method to make POST requests. Payload is already a dict.
 
         allow_retry=False disables 401 token-refresh replay (mutating order paths).
+
+        Disclosure (MMF_SDK_CONFIG_EXPLICIT_1): server-controlled text -- response bodies, errorMessage, reason
+        phrases, exception text -- is logged or raised only through the disclosure guard, which withholds any text
+        sharing a 4-character window with the current or a retired token or a configured credential. The exception
+        handler only binds the caught exception; interpretation happens outside it, inside a guard that turns any
+        failure of the interpretation itself into APIError. Every exception is raised outside the except blocks
+        (empty __context__); __cause__ is the transport exception only when nothing it renders discloses.
         """
         if not is_validation_or_reauth_call:
             self._ensure_valid_token()
 
         request_url = f"{self.base_url}{endpoint}"
         action_desc = f"APIClient POST to {endpoint}"
-        
-        # Use instance's default timeouts if no override is provided
         effective_timeout = per_request_timeout_override if per_request_timeout_override is not None \
                             else (self.connect_timeout, self.read_timeout)
 
-        log_auth_hdr_display = self.session.headers.get("Authorization","")
-        if log_auth_hdr_display and len(log_auth_hdr_display) > 25 : 
-            log_auth_hdr_display = log_auth_hdr_display[:25] + "..."
-
+        # Never log any part of the bearer token; record only whether an Authorization header is set.
+        log_auth_hdr_display = "present" if self.session.headers.get("Authorization") else ""
         logger.debug(
             "%s: URL='%s', Timeout=(%s, %s), TokenUsed: %s, PayloadKeys:'%s'",
             action_desc, request_url, effective_timeout[0], effective_timeout[1],
             log_auth_hdr_display or "None", list(payload_dict.keys())
         )
+        windows = self._disclosure_windows()
+
+        def safe(text):
+            return withhold(text, windows)
 
         response: Optional[requests.Response] = None
+        response_data: Any = None
+        caught: Optional[BaseException] = None
         try:
             response = self.session.post(request_url, json=payload_dict, timeout=effective_timeout)
-            response.raise_for_status() 
-            response_data = response.json() 
+            response.raise_for_status()
+            response_data = response.json()
+        except Exception as e:  # pylint: disable=broad-except
+            caught = e
 
-            if response_data.get("success") is True:
+        pending: Optional[Exception] = None
+        cause: Optional[BaseException] = caught
+        reauth_after_401 = False
+        interpretation_failure: Optional[BaseException] = None
+        try:
+            if caught is not None:
+                pending, reauth_after_401 = self._interpret_post_failure(
+                    caught, response, endpoint, action_desc, request_url, is_validation_or_reauth_call, allow_retry,
+                    windows)
+            elif not isinstance(response_data, dict):
+                pending = APIError(f"Unexpected Python error processing API call for {action_desc}: "
+                                   f"response is not a JSON object")
+            elif response_data.get("success") is True:
                 logger.debug("%s successful (API indicated success:true).", action_desc)
                 return response_data
-            
-            # Handle API returning success=false
-            err_msg_api = response_data.get('errorMessage')
-            err_code_api = response_data.get('errorCode')
-            logger.error(
-                "%s reported API failure (success:false): Msg='%s', Code='%s'. Full Response: %s",
-                action_desc, err_msg_api or 'N/A', str(err_code_api), response_data
-            )
-            specific_exception = map_api_error_response(endpoint, response_data)
-            if specific_exception:
-                raise specific_exception
-            # Fallback to generic APIResponseError if no specific mapping
-            raise APIResponseError(
-                err_msg_api or f"API call to {endpoint} returned success=false with unmapped errorCode: {str(err_code_api)}",
-                error_code=err_code_api, # Pass error_code if available
-                raw_response=response_data # Pass raw_response if available
-            )
-        except requests.exceptions.HTTPError as e:
-            # Ensure err_text and resp_hdrs are defined before use in exception raising
-            err_text = e.response.text if e.response is not None else "No response body"
+            else:   # the API returned success=false
+                err_msg_api = response_data.get('errorMessage')
+                err_code_api = response_data.get('errorCode')
+                logger.error(
+                    "%s reported API failure (success:false): Msg='%s', Code='%s'. Full Response: %s",
+                    action_desc, safe(err_msg_api or 'N/A'), safe(str(err_code_api)), safe(response_data)
+                )
+                if safe(response_data) == WITHHELD:
+                    pending = APIResponseError(f"API call to {endpoint} returned success=false: {WITHHELD}",
+                                               error_code=numeric_code(err_code_api))
+                else:
+                    pending = map_api_error_response(endpoint, response_data) or APIResponseError(
+                        err_msg_api or f"API call to {endpoint} returned success=false with unmapped errorCode: "
+                                       f"{str(err_code_api)}",
+                        error_code=err_code_api, raw_response=response_data)
+        except Exception as e:  # pylint: disable=broad-except
+            interpretation_failure = e
+        if interpretation_failure is not None:   # the interpretation itself failed: typed, text-free, unchained
+            logger.error("Unexpected Python error interpreting the response to %s: %s", action_desc,
+                         type(interpretation_failure).__name__)
+            pending, cause, reauth_after_401 = APIError(
+                f"Unexpected Python error processing API call for {action_desc}: "
+                f"{type(interpretation_failure).__name__}"), None, False
+
+        if reauth_after_401:   # outside every except block: nothing raised here has the 401 as __context__
+            logger.warning("Received 401 Unauthorized for %s. Attempting re-authentication.", action_desc)
+            reauth_err: Optional[AuthenticationError] = None
+            try:
+                self._perform_re_authentication_internal()
+            except AuthenticationError as e:
+                reauth_err = e
+            if reauth_err is None:
+                logger.info("Retrying %s once after successful re-authentication.", action_desc)
+                return self._post_request(endpoint, payload_dict,
+                                          is_validation_or_reauth_call=False,
+                                          per_request_timeout_override=effective_timeout,
+                                          allow_retry=False)
+            reauth_failure = safe(reauth_err)
+            logger.error("Re-authentication after 401 failed for %s: %s", action_desc, reauth_failure)
+            pending = APIHttpError(401, f"Original 401 error for {action_desc}, re-authentication also failed: "
+                                        f"{reauth_failure}")
+
+        if cause is not None and not exception_discloses(cause, windows):
+            raise pending from cause
+        raise pending
+
+    def _interpret_post_failure(self, e, response, endpoint, action_desc, request_url, is_validation_or_reauth_call,
+                                allow_retry, windows):
+        """-> (exception to raise or None, re-authenticate-after-401?). Called outside any except block; logs only
+        guarded text. Any exception it raises is converted by the caller into a text-free APIError."""
+        def safe(text):
+            return withhold(text, windows)
+        # exc_info is the exception object itself (never True, which would render whatever sys.exc_info() holds in
+        # the caller), and only when nothing it renders discloses
+        exc_info = e if not exception_discloses(e, windows) else None
+        if isinstance(e, requests.exceptions.HTTPError):
+            status = e.response.status_code if e.response is not None else 0
+            err_text = safe(e.response.text if e.response is not None else "No response body")
             resp_hdrs = dict(e.response.headers) if e.response is not None else {}
-            logger.error(
-                "HTTP error during %s: Status Code %s - Response Text: %s",
-                action_desc, e.response.status_code if e.response is not None else 'N/A', err_text
-            )
-            
-            # Handle ASP.NET validation errors (HTTP 400)
-            if e.response is not None and e.response.status_code == 400:
+            logger.error("HTTP error during %s: Status Code %s - Response Text: %s",
+                         action_desc, status or 'N/A', err_text)
+            if status == 400:   # ASP.NET validation errors
+                error_data_dict: Any = None
+                parse_failed = False
                 try:
                     error_data_dict = e.response.json()
-                    if "errors" in error_data_dict and "title" in error_data_dict and \
-                       "validation errors occurred" in error_data_dict["title"].lower():
-                        error_messages = [
-                            f"Field '{field}': {'; '.join(messages)}"
-                            for field, messages in error_data_dict.get("errors", {}).items()
-                        ]
-                        detailed_error_message = "API Validation Error: " + " | ".join(error_messages)
-                        # Pass raw_response to InvalidParameterError
-                        raise InvalidParameterError(
-                            detailed_error_message,
-                            error_code=e.response.status_code, raw_response=error_data_dict
-                        ) from e
-                    else: 
-                        logger.warning("APIClient: HTTP 400 for %s, but not a recognized ASP.NET validation error structure. Body: %s",
-                                       action_desc, err_text[:200])
-                except (json.JSONDecodeError, TypeError, KeyError): # Added json.JSONDecodeError
-                    logger.warning("APIClient: HTTP 400 for %s, JSON parsing of body failed or unexpected structure. Body: %s",
-                                   action_desc, err_text[:200])
-
-            # Handle 401 Unauthorized with re-authentication attempt
-            if (
-                e.response is not None
-                and e.response.status_code == 401
-                and not is_validation_or_reauth_call
-                and allow_retry
-            ):
-                logger.warning("Received 401 Unauthorized for %s. Attempting re-authentication.", action_desc)
-                try:
-                    self._perform_re_authentication_internal()
-                    logger.info("Retrying %s once after successful re-authentication.", action_desc)
-                    # After re-auth, call _post_request again for the original request
-                    return self._post_request(endpoint, payload_dict, 
-                                              is_validation_or_reauth_call=False, # It's the original request now
-                                              per_request_timeout_override=effective_timeout,
-                                              allow_retry=False)
-                except AuthenticationError as reauth_err:
-                    logger.error("Re-authentication after 401 failed for %s: %s", action_desc, reauth_err)
-                    # Raise APIHttpError for the original 401, indicating re-auth also failed
-                    raise APIHttpError(
-                        e.response.status_code,
-                        f"Original 401 error for {action_desc}, re-authentication also failed: {reauth_err}",
-                        # Pass attributes to custom APIHttpError
-                        # response_text=err_text, headers=resp_hdrs # Assuming APIHttpError accepts these
-                    ) from e
-            elif e.response is not None and e.response.status_code == 429: # Rate Limit
-                retry_after_header = resp_hdrs.get('Retry-After')
-                retry_secs = int(retry_after_header) if retry_after_header and retry_after_header.isdigit() else None
-                raise RateLimitExceededError(
-                    f"Rate limit (HTTP 429) for {action_desc}.",
-                    error_code=429, # Pass error_code
-                    # raw_response=None, headers=resp_hdrs, retry_after_seconds=retry_secs # Assuming RateLimitExceededError accepts these
-                ) from e
-            # General HTTP error if not specifically handled above
-            raise APIHttpError(e.response.status_code if e.response is not None else 0, str(e), 
-                               # response_text=err_text, headers=resp_hdrs # Assuming APIHttpError accepts these
-                              ) from e
-        except requests.exceptions.RetryError as e: # Should be rare if session doesn't have retries configured
-            original_cause = e.args[0] if e.args else e 
+                except Exception:  # pylint: disable=broad-except
+                    parse_failed = True
+                if not parse_failed and isinstance(error_data_dict, dict) and "errors" in error_data_dict \
+                        and isinstance(error_data_dict.get("title"), str) \
+                        and "validation errors occurred" in error_data_dict["title"].lower() \
+                        and isinstance(error_data_dict.get("errors"), dict):
+                    error_messages = [
+                        f"Field '{field}': {'; '.join(str(m) for m in messages)}"
+                        for field, messages in error_data_dict["errors"].items()
+                    ]
+                    detailed_error_message = "API Validation Error: " + " | ".join(error_messages)
+                    if safe(detailed_error_message) == WITHHELD or safe(error_data_dict) == WITHHELD:
+                        return InvalidParameterError("API Validation Error: " + WITHHELD, error_code=400), False
+                    return InvalidParameterError(detailed_error_message, error_code=400,
+                                                 raw_response=error_data_dict), False
+                logger.warning("APIClient: HTTP 400 for %s, body is not a recognized ASP.NET validation error "
+                               "structure. Body: %s", action_desc, err_text[:200])
+            if status == 401 and not is_validation_or_reauth_call and allow_retry:
+                return None, True
+            if status == 429:
+                return RateLimitExceededError(f"Rate limit (HTTP 429) for {action_desc}.", error_code=429), False
+            return APIHttpError(status, safe(str(e))), False
+        if isinstance(e, requests.exceptions.RetryError):  # rare: the session has no retries configured
+            original_cause = safe(e.args[0] if e.args else e)
             logger.error("Max retries exceeded for %s. Last error: %s", action_desc, original_cause)
-            raise APIError(f"Max retries exceeded for {action_desc}. Last error: {original_cause}") from e
-        except requests.exceptions.Timeout as e:
-            logger.error("Timeout during %s to %s: %s", action_desc, request_url, e)
-            raise APITimeoutError(f"Timeout during {action_desc}.") from e
-        except requests.exceptions.RequestException as e: 
-            logger.error("Request exception during %s: %s", action_desc, e, exc_info=True)
-            raise APIError(f"Request exception during {action_desc}: {e}") from e
-        except json.JSONDecodeError as e:
-            resp_text = response.text if response and hasattr(response, "text") else "N/A"
-            status_code_str = str(response.status_code) if response else 'N/A'
-            logger.error(
-                "Failed to decode JSON from %s (HTTP status %s): %s. Resp: %s",
-                action_desc, status_code_str, e, resp_text[:500]
-            )
-            raise APIResponseParsingError( 
+            return APIError(f"Max retries exceeded for {action_desc}. Last error: {original_cause}"), False
+        if isinstance(e, requests.exceptions.Timeout):
+            logger.error("Timeout during %s to %s: %s", action_desc, request_url, safe(e))
+            return APITimeoutError(f"Timeout during {action_desc}."), False
+        if isinstance(e, requests.exceptions.RequestException):
+            logger.error("Request exception during %s: %s", action_desc, safe(e), exc_info=exc_info)
+            return APIError(f"Request exception during {action_desc}: {safe(e)}"), False
+        if isinstance(e, json.JSONDecodeError):
+            resp_text = safe(response.text if response is not None and hasattr(response, "text") else "N/A")
+            status_code_str = str(response.status_code) if response is not None else 'N/A'
+            logger.error("Failed to decode JSON from %s (HTTP status %s): %s. Resp: %s",
+                         action_desc, status_code_str, safe(e), resp_text[:500])
+            return APIResponseParsingError(
                 f"Invalid JSON response from {action_desc} (HTTP status {status_code_str}).",
-                raw_response_text=resp_text
-            ) from e
-        except APIError: # Re-raise specific APIErrors already raised
-            raise 
-        except Exception as e: # Catch-all for other unexpected errors
-            logger.error("Unexpected Python error during %s: %s", action_desc, e, exc_info=True)
-            raise APIError(f"Unexpected Python error processing API call for {action_desc}: {e}") from e
+                raw_response_text=resp_text), False
+        logger.error("Unexpected Python error during %s: %s", action_desc, safe(e), exc_info=exc_info)
+        return APIError(f"Unexpected Python error processing API call for {action_desc}: {safe(e)}"), False
 
     def _post_request_for_outcome(
         self,
@@ -465,6 +505,7 @@ class APIClient:
         request_url = f"{self.base_url}{endpoint}"
         effective_timeout = (self.connect_timeout, self.read_timeout)
         request_sent = False
+        windows = self._disclosure_windows()   # error_message text passes the disclosure guard
 
         try:
             # Exactly one outbound attempt — no 401 re-auth replay, no loops.
@@ -482,7 +523,7 @@ class APIClient:
                     body = parsed
                     err_msg = parsed.get("errorMessage")
                     if err_msg is not None:
-                        err_msg = str(err_msg)
+                        err_msg = withhold(err_msg, windows)
             except (json.JSONDecodeError, ValueError, TypeError):
                 body = None
 
@@ -506,13 +547,15 @@ class APIClient:
                 )
             return (body, None, True, True, None)
         except requests.exceptions.Timeout as exc:
-            return (None, "timeout", True, False, str(exc))
+            caught, kind, sent = exc, "timeout", True
         except requests.exceptions.ConnectionError as exc:
-            return (None, "connection_error", request_sent, False, str(exc))
+            caught, kind, sent = exc, "connection_error", request_sent
         except requests.exceptions.RequestException as exc:
-            return (None, "connection_error", request_sent, False, str(exc))
+            caught, kind, sent = exc, "connection_error", request_sent
         except Exception as exc:  # pylint: disable=broad-except
-            return (None, "transport_error", request_sent, False, str(exc))
+            caught, kind, sent = exc, "transport_error", request_sent
+        # handlers above only bind; the error text is built here, through the disclosure guard
+        return (None, kind, sent, False, withhold(caught, windows))
 
     @staticmethod
     def _map_place_order_outcome(
@@ -1292,54 +1335,21 @@ class APIClient:
     @staticmethod
     def initial_authenticate_app(username: str, password: str, app_id: str, verify_key: str,
                                  api_url: Optional[str] = None) -> schemas.AuthResponse:
-        """Authenticates as an authorized application, returning a Pydantic AuthResponse model."""
-        # (Code for this method remains as it was, assuming it's correct for its purpose
-        # and that schemas.AuthLoginAppRequest and schemas.AuthResponse are correct)
-        try:
-            request_model = schemas.AuthLoginAppRequest(
-                userName=username, password=password, appId=app_id, verifyKey=verify_key
-            )
-        except ValidationError as e_val: # Pydantic validation for request model
-            logger.error("Validation error creating AuthLoginAppRequest: %s", e_val)
-            raise AuthenticationError(f"Invalid parameters for app authentication request: {e_val}") from e_val
+        """Authenticates as an authorized application, returning a Pydantic AuthResponse model.
 
-        payload_dict = request_model.model_dump(by_alias=True)
-        base_url = api_url if api_url else API_URL # Use API_URL from config
-        request_url = f"{base_url}/api/Auth/loginApp"
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        api_url: REFUSED when not None (C-3); the base URL comes from the configured Settings.
+        The request carries a password and a verify key, so it goes through tsxapipy.api.credential_http: failures
+        raise AuthenticationError with no credential material, exception text or response content, chained to
+        nothing."""
+        settings = get_settings()
+        refuse_overrides(api_url=api_url)
         action_desc = "Static Initial App Authentication"
+        payload_dict = build_payload(action_desc, schemas.AuthLoginAppRequest,
+                                     userName=username, password=password, appId=app_id, verifyKey=verify_key)
+        request_url = f"{settings.api_url}/api/Auth/loginApp"
         logger.debug("%s: URL='%s'", action_desc, request_url)
-        response: Optional[requests.Response] = None
-        try:
-            # This is a direct requests.post, not using self.session or self._post_request
-            # because it's a static method, possibly called before an APIClient instance exists.
-            response = requests.post(request_url, headers=headers, json=payload_dict, timeout=15)
-            response.raise_for_status()
-            response_data_dict = response.json()
-            
-            auth_response_model = schemas.AuthResponse.model_validate(response_data_dict)
-
-            if auth_response_model.success and auth_response_model.token:
-                logger.info("%s successful.", action_desc)
-                return auth_response_model
-            
-            default_msg = (f"App login failed (API errorCode: {auth_response_model.error_code}) "
-                           "or token missing in response.")
-            final_err_msg = auth_response_model.error_message or default_msg
-            logger.error("%s failed: %s. Response: %s", action_desc, final_err_msg, auth_response_model)
-            raise AuthenticationError(final_err_msg)
-        except ValidationError as e_resp_val: # Pydantic validation for response model
-            raw_text_for_error = response.text[:500] if response and response.text else "No response text available"
-            logger.error("Failed to validate app authentication response: %s. Raw: %s", e_resp_val, raw_text_for_error)
-            raise AuthenticationError(f"Invalid app authentication response structure: {e_resp_val}") from e_resp_val
-        except requests.exceptions.HTTPError as e:
-            err_text = e.response.text if e.response is not None else "No response body"
-            http_err_msg = f"HTTP error during {action_desc}: {e.response.status_code if e.response is not None else 'N/A'}"
-            if err_text: http_err_msg += f" - {err_text}"
-            raise AuthenticationError(http_err_msg) from e
-        except requests.exceptions.JSONDecodeError as e: # Corrected to requests.exceptions
-            response_text = response.text if response else 'No response'
-            logger.error("Failed to decode JSON response during %s: %s. Text: %s", action_desc, e, response_text, exc_info=True)
-            raise AuthenticationError(f"Invalid JSON response during app authentication: {e}") from e
-        except Exception as e_auth_app: # pylint: disable=broad-except
-            raise AuthenticationError(f"Unexpected error during {action_desc}: {e_auth_app}") from e_auth_app
+        # A direct POST, not self.session: this is a static method, possibly called before an APIClient exists.
+        data = post_credential_request(action_desc, request_url, payload_dict, timeout=15)
+        auth_response_model = parse_auth_response(action_desc, data)
+        logger.info("%s successful.", action_desc)
+        return auth_response_model

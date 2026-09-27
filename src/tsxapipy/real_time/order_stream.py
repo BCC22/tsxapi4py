@@ -4,7 +4,7 @@ from typing import Callable, Optional, Any, List, Dict
 import time 
 
 from signalrcore.hub_connection_builder import HubConnectionBuilder
-from tsxapipy.config import USER_HUB_URL # Uses config var for User Hub URL
+from tsxapipy.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,8 @@ class UserHubStream:
         Raises:
             ValueError: If `token` is empty.
         """
+        # MMF_SDK_CONFIG_EXPLICIT_1: the user hub endpoint comes only from the configured Settings, read first.
+        self._user_hub_url: str = get_settings().user_hub_url
         if not token:
             raise ValueError("Authentication token cannot be empty for UserHubStream.")
         # account_id_to_watch can be non-positive if only global subscriptions are desired,
@@ -85,8 +87,8 @@ class UserHubStream:
         self.subscribe_to_accounts_globally: bool = subscribe_to_accounts_globally
 
         self.connection: Optional[HubConnectionBuilder] = None
-        self._hub_url_with_token: str = f"{USER_HUB_URL}?access_token={self.token}"
-        logger.debug(f"UserHubStream: Hub URL configured: {USER_HUB_URL}?access_token=TOKEN_HIDDEN")
+        self._hub_url_with_token: str = f"{self._user_hub_url}?access_token={self.token}"
+        logger.debug(f"UserHubStream: Hub URL configured: {self._user_hub_url}?access_token=TOKEN_HIDDEN")
         
         self._build_connection()
 
@@ -253,7 +255,7 @@ class UserHubStream:
 
         logger.info("UserHubStream: Token update requested. Restarting connection with new token...")
         self.token = new_token
-        self._hub_url_with_token = f"{USER_HUB_URL}?access_token={self.token}"
+        self._hub_url_with_token = f"{self._user_hub_url}?access_token={self.token}"
         
         if self.connection and self.connection.transport_connected:
             logger.info("UserHubStream: Stopping existing connection for token update...")
